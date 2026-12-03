@@ -24,16 +24,33 @@ with st.sidebar:
     else:
         direction = "east_west"
 
-    roof_preset = st.selectbox(
-        "Roof size",
-        options=["small", "standard", "large"],
-        index=1,
-        format_func=lambda x: {
-            "small": "Small (~35 m²)",
-            "standard": "Standard (~60 m²)",
-            "large": "Large (~90 m²)",
-        }[x],
+   area_mode = st.radio(
+        "Roof size input",
+        options=["Preset", "Exact m²"],
+        horizontal=True,
     )
+
+    if area_mode == "Preset":
+        roof_preset = st.selectbox(
+            "Roof size",
+            options=["small", "standard", "large"],
+            index=1,
+            format_func=lambda x: {
+                "small": "Small (~35 m²)",
+                "standard": "Standard (~60 m²)",
+                "large": "Large (~90 m²)",
+            }[x],
+        )
+        roof_area_m2 = None
+    else:
+        roof_area_m2 = st.number_input(
+            "Exact roof area (m²)",
+            min_value=10.0,
+            max_value=300.0,
+            value=60.0,
+            step=5.0,
+        )
+        roof_preset = "standard"
 
     monthly_bill_eur = st.number_input(
         "Monthly electricity bill (€)", min_value=20.0, max_value=800.0, value=135.0, step=5.0
