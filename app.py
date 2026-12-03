@@ -346,4 +346,88 @@ try:
 
     st.info(res["recommendation_reason"])
 
-    yield_dependent_ok = res["
+    yield_dependent_ok = res["pvgis_available"]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("System Size", f"{res['system_size_kwp']} kWp", f"{res['panel_count']} panels")
+    c2.metric(
+        "Battery",
+        f"{res['selected_battery_kwh']} kWh",
+        f"Self-sufficiency: {res['self_sufficiency_pct']}%" if yield_dependent_ok else "N/A",
+    )
+    c3.metric("Turnkey Cost", f"€{res['turnkey_cost_eur'][0]:,} – €{res['turnkey_cost_eur'][1]:,}")
+    c4.metric(
+        "Payback",
+        f"{res['payback_years'][0]} – {res['payback_years'][1]} yrs" if yield_dependent_ok else "N/A",
+        f"{res['annual_yield_kwh']:,} kWh/yr" if yield_dependent_ok else "No PVGIS yield",
+    )
+
+    p1, p2 = st.columns(2)
+    p1.metric(
+        "Annual Savings",
+        f"€{res['annual_savings_eur'][0]:,} – €{res['annual_savings_eur'][1]:,} / yr" if yield_dependent_ok else "N/A",
+    )
+    p2.metric(
+        "20-Year Profit",
+        f"€{res['profit_20yr_eur'][0]:,} – €{res['profit_20yr_eur'][1]:,}" if yield_dependent_ok else "N/A",
+    )
+
+    if yield_dependent_ok:
+        st.divider()
+        st.subheader("3. Visual Energy & Economics Breakdown")
+
+        g1, g2 = st.columns(2)
+
+        with g1:
+            st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
+            _render_grouped_month_bar(
+                monthly_df,
+                ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"],
+                height=300,
+            )
+
+        with g2:
+            st.markdown(f"**Battery Sizing Comparison (★ Recommended: {res['recommended_battery_kwh']} kWh)**")
+            styled_batt = _build_styled_battery_table(
+                res["all_battery_options"], res["recommended_battery_kwh"]
+            )
+            st.dataframe(styled_batt, width="stretch", hide_index=True, height=210)
+
+        st.divider()
+        st.markdown("**20-Year Cumulative Net Cash Flow (Midpoint Estimate, Undiscounted)**")
+        cashflow_df = _build_cumulative_cashflow_df(res)
+        st.line_chart(cashflow_df, height=300)
+
+        monthly_grid_df = pd.DataFrame(
+            {
+                "Self-Used Solar (kWh)": monthly_df["Self-Used Solar (kWh)"],
+                "Grid Export (kWh)": monthly_df["Grid Export (kWh)"],
+                "Est. Grid Import (kWh)": (
+                    monthly_df["Household Load (kWh)"] - monthly_df["Self-Used Solar (kWh)"]
+                ).clip(lower=0.0),
+            },
+            index=monthly_df.index,
+        )
+        monthly_grid_df.index.name = "Month"
+        st.markdown("**Monthly Self-Use vs. Grid Export & Grid Import (kWh)**")
+        _render_grouped_month_bar(
+            monthly_grid_df,
+            ["Self-Used Solar (kWh)", "Grid Export (kWh)", "Est. Grid Import (kWh)"],
+            height=300,
+        )
+
+    with st.expander("Key Engineering & Economic Assumptions"):
+        assump = res["assumptions"]
+        st.markdown(
+            f"""
+- **Load profile:** BDEW H0-style seasonal (`winter` / `transition` / `summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights scaled to your annual kWh, with heating and EV shaping
+- **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
+- **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years (nominal/undiscounted cash flow)
+- **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve on conservative bound
+- **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
+- **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp (EEG 2023 surplus rates, 1 Aug – 31 Dec 2026)
+            """
+        )
+
+except Exception as exc:
+    st.error(f"Error: {exc}")
