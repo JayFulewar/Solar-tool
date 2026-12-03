@@ -556,4 +556,52 @@ def run_feasibility_configurator(
             flat_surcharge_high=flat_surcharge_high,
             fuse_box_low=fuse_box_low,
             fuse_box_high=fuse_box_high,
-            cost_
+            cost_per_kwp_band=tier["cost_per_kwp"],
+            has_yield_data=pvgis_available,
+        )
+        for b_size in (0, 5, 10, 15)
+    ]
+
+    recommended_kwh, recommendation_reason = recommend_battery_size(
+        candidates=candidates,
+        exact_kwp=exact_kwp,
+        daytime_home=daytime_home,
+        has_ev=has_ev,
+        has_heat_pump=has_heat_pump,
+        has_yield_data=pvgis_available,
+    )
+
+    selected_kwh = recommended_kwh if battery_kwh is None else int(battery_kwh)
+    selected = next((c for c in candidates if c["battery_kwh"] == selected_kwh), candidates[0])
+    monthly_df = build_monthly_summary_df(pv_kw, load_kw, selected["_flow"])
+
+    clean_options = {
+        c["battery_kwh"]: {k: v for k, v in c.items() if not k.startswith("_")}
+        for c in candidates
+    }
+
+    return {
+        "location": f"{loc['place']}, {loc['state']} ({loc['postal_code']})",
+        "yield_source": yield_source,
+        "pvgis_available": pvgis_available,
+        "state_grid_price_ct_kwh": (round(grid_low * 100, 1), round(grid_high * 100, 1)),
+        "inferred_annual_load_kwh": int(round(total_annual_kwh)),
+        "panel_tier": tier["name"],
+        "panel_count": panel_count,
+        "system_size_kwp": exact_kwp,
+        "recommended_battery_kwh": recommended_kwh,
+        "recommendation_reason": recommendation_reason,
+        "selected_battery_kwh": selected_kwh,
+        "annual_yield_kwh": selected["annual_yield_kwh"],
+        "self_sufficiency_pct": selected["self_sufficiency_pct"],
+        "turnkey_cost_eur": selected["turnkey_cost_eur"],
+        "annual_savings_eur": selected["annual_savings_eur"],
+        "payback_years": selected["payback_years"],
+        "profit_20yr_eur": selected["profit_20yr_eur"],
+        "all_battery_options": clean_options,
+        "monthly_summary": monthly_df,
+        "hourly_pv_kw": pv_kw,
+        "hourly_load_kw": load_kw,
+        "hourly_soc_kwh": selected["_flow"]["hourly_soc_kwh"],
+        "assumptions": ASSUMPTIONS,
+    }
