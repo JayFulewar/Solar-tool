@@ -6,7 +6,38 @@ st.set_page_config(page_title="Solar Check", page_icon="☀️", layout="wide")
 st.title("☀️ Solar & Battery Check for Your Home")
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
+def _cached_success_configurator(
+    postal_code: str,
+    roof_type: str,
+    direction: str,
+    roof_preset: str,
+    monthly_bill_eur: float,
+    daytime_home: bool,
+    has_ev: bool,
+    has_heat_pump: bool,
+    panel_tier: str,
+    battery_kwh: int | None,
+    old_fuse_box: bool,
+) -> dict:
+    res = run_feasibility_configurator(
+        postal_code=postal_code,
+        roof_type=roof_type,
+        direction=direction,
+        roof_preset=roof_preset,
+        monthly_bill_eur=monthly_bill_eur,
+        daytime_home=daytime_home,
+        has_ev=has_ev,
+        has_heat_pump=has_heat_pump,
+        panel_tier=panel_tier,
+        battery_kwh=battery_kwh,
+        old_fuse_box=old_fuse_box,
+    )
+    if not res["pvgis_available"]:
+        raise RuntimeError("PVGIS unavailable")
+    return res
+
+
 def cached_run_configurator(
     postal_code: str,
     roof_type: str,
@@ -20,19 +51,35 @@ def cached_run_configurator(
     battery_kwh: int | None,
     old_fuse_box: bool,
 ) -> dict:
-    return run_feasibility_configurator(
-        postal_code=postal_code,
-        roof_type=roof_type,
-        direction=direction,
-        roof_preset=roof_preset,
-        monthly_bill_eur=monthly_bill_eur,
-        daytime_home=daytime_home,
-        has_ev=has_ev,
-        has_heat_pump=has_heat_pump,
-        panel_tier=panel_tier,
-        battery_kwh=battery_kwh,
-        old_fuse_box=old_fuse_box,
-    )
+    clean_plz = postal_code.strip()
+    try:
+        return _cached_success_configurator(
+            postal_code=clean_plz,
+            roof_type=roof_type,
+            direction=direction,
+            roof_preset=roof_preset,
+            monthly_bill_eur=monthly_bill_eur,
+            daytime_home=daytime_home,
+            has_ev=has_ev,
+            has_heat_pump=has_heat_pump,
+            panel_tier=panel_tier,
+            battery_kwh=battery_kwh,
+            old_fuse_box=old_fuse_box,
+        )
+    except RuntimeError:
+        return run_feasibility_configurator(
+            postal_code=clean_plz,
+            roof_type=roof_type,
+            direction=direction,
+            roof_preset=roof_preset,
+            monthly_bill_eur=monthly_bill_eur,
+            daytime_home=daytime_home,
+            has_ev=has_ev,
+            has_heat_pump=has_heat_pump,
+            panel_tier=panel_tier,
+            battery_kwh=battery_kwh,
+            old_fuse_box=old_fuse_box,
+        )
 
 
 with st.sidebar:
@@ -113,7 +160,8 @@ try:
     st.subheader(f"Results — {res['location']}")
     st.caption(
         f"Data source: {res['yield_source']} | State grid tariff band: "
-        f"{res['state_grid_price_ct_kwh'][0]}–{res['state_grid_price_ct_kwh'][1]} ct/kWh"
+        f"{res['state_grid_price_ct_kwh'][0]}–{res['state_grid_price_ct_kwh'][1]} ct/kWh | "
+        f"Modeled load: ~{res['inferred_annual_load_kwh']:,} kWh/yr"
     )
 
     if not res["pvgis_available"]:
@@ -182,7 +230,6 @@ try:
             options=["Summer Week (Mid-June)", "Winter Week (Mid-January)"],
             horizontal=True,
         )
-        # Mid-June: June 15 = day 165 -> hour 3960; Mid-January: Jan 15 = day 14 -> hour 336
         start_hr = 3960 if season_choice.startswith("Summer") else 336
         end_hr = start_hr + 168
         timestamps = pd.date_range("2023-01-01", periods=8760, freq="h")[start_hr:end_hr]
@@ -201,11 +248,12 @@ try:
         assump = res["assumptions"]
         st.markdown(
             f"""
-            - **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
-            - **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
-            - **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve
-            - **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
-            - **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp
+- **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
+- **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
+- **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve (conservative bound)
+- **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
+- **Inferred annual load floor:** {assump['min_inferred_annual_kwh']:.0f} kWh/yr when estimating from monthly electricity bill
+- **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp
             """
         )
 
