@@ -1,158 +1,277 @@
+import pandas as pd
 import streamlit as st
-from engine import PANEL_TIERS, run_feasibility_configurator
+from engine import (
+    PANEL_TIERS,
+    ROOF_SIZE_PRESETS_M2,
+    run_feasibility_study,
+)
 
 st.set_page_config(
-    page_title="Solar & Battery Feasibility Check",
+    page_title="Solar & Battery Feasibility Calculator (Germany)",
     page_icon="☀️",
     layout="wide",
 )
 
-st.title("☀️ Solar & Battery Check for Your Home")
+st.title("☀️ Residential Solar & Battery Feasibility Calculator (Germany)")
 st.caption(
-    "Estimate system size, battery fit, cost ranges, and payback for Germany "
-    "(0% VAT, state tariff bands, and statutory EEG feed-in rates)."
+    "8,760-hour EU PVGIS satellite solar simulation + BDEW h0_dyn load profile + 2026 German EEG & turnkey cost benchmarks (0% VAT)."
 )
 
+# ==============================================================================
+# SIDEBAR INPUTS
+# ==============================================================================
 with st.sidebar:
-    st.header("1. Home & Usage")
-    postal_code = st.text_input("Postal code (PLZ)", value="90522", max_chars=10)
-    country = st.selectbox("Country", options=["DE"], index=0)
+    st.header("Your Home & Roof")
 
-    st.subheader("Roof")
-    roof_map = {"Slanted roof": "slanted", "Flat roof": "flat"}
-    roof_type = roof_map[st.radio("Roof type", options=list(roof_map.keys()), horizontal=True)]
+    st.subheader("1. Location")
+    postal_code = st.text_input("German Postal Code (PLZ)", value="90522", max_chars=5)
 
-    if roof_type == "slanted":
-        dir_map = {"South": "south", "East / West": "east_west", "North": "north"}
-        direction = dir_map[st.selectbox("Roof direction", options=list(dir_map.keys()), index=0)]
-        if direction == "north":
-            st.warning("North-facing roofs generate less power in Germany and take longer to pay back.")
-    else:
-        direction = "east_west"
-        st.info("Flat roofs default to a 12° East-West layout with a +15% to +25% mounting cost band.")
-
-    area_mode = st.radio("Roof size input", options=["Preset", "Exact m²"], horizontal=True)
-    if area_mode == "Preset":
-        preset_map = {
-            "Small (~35 m²)": "small",
-            "Standard (~60 m²)": "standard",
-            "Large (~90 m²)": "large",
-        }
-        roof_preset = preset_map[st.selectbox("Roof size preset", options=list(preset_map.keys()), index=1)]
-        roof_area_m2 = None
-    else:
-        roof_area_m2 = st.number_input(
-            "Usable roof area (m²)",
-            min_value=10.0,
-            max_value=300.0,
-            value=60.0,
-            step=5.0,
-        )
-        roof_preset = "standard"
-
-    st.subheader("Electricity Usage")
-    usage_mode = st.radio(
-        "Usage input method",
-        options=["Monthly bill (€)", "Annual usage (kWh)", "Household size"],
+    st.subheader("2. Roof & Panel Tier")
+    roof_input_mode = st.radio(
+        "Roof Area Input",
+        options=["Preset size", "Exact roof area (m²)"],
+        horizontal=True,
     )
-    annual_kwh = None
-    monthly_bill_eur = None
-    household_people = 3
 
-    if usage_mode == "Monthly bill (€)":
-        monthly_bill_eur = st.number_input(
-            "Monthly electricity bill (€)", min_value=20.0, max_value=800.0, value=135.0, step=5.0
+    if roof_input_mode == "Preset size":
+        roof_size_key = st.selectbox(
+            "Roof Size",
+            options=list(ROOF_SIZE_PRESETS_M2.keys()),
+            index=1,
+            format_func=lambda k: ROOF_SIZE_PRESETS_M2[k]["label"],
         )
-    elif usage_mode == "Annual usage (kWh)":
-        annual_kwh = st.number_input(
-            "Annual usage (kWh/yr)", min_value=800.0, max_value=30000.0, value=3800.0, step=100.0
-        )
+        custom_roof_area_m2 = None
     else:
-        household_people = st.slider("People in household", min_value=1, max_value=6, value=3)
+        roof_size_key = None
+        custom_roof_area_m2 = st.number_input(
+            "Gross Roof Area (m²)",
+            min_value=10.0,
+            max_value=500.0,
+            value=60.0,
+            step=1.0,
+        )
 
-    st.subheader("Routine & Appliances")
-    daytime_home = st.checkbox("Someone home during the day", value=False)
-    has_ev = st.checkbox("Electric car (EV) at home", value=False)
-    has_heat_pump = st.checkbox("Heat pump", value=False)
-    old_fuse_box = st.checkbox("Older fuse box / meter cabinet (pre-2000)", value=False)
+    roof_type = st.selectbox(
+        "Roof Type",
+        options=["slanted", "flat"],
+        format_func=lambda r: "Slanted Roof (35°)" if r == "slanted" else "Flat Roof (12° East-West)",
+    )
 
-st.subheader("2. Hardware Configurator")
-col_panel, col_batt = st.columns([1.2, 1.8])
+    direction = st.selectbox(
+        "Primary Roof Orientation",
+        options=["south", "east_west", "north"],
+        disabled=(roof_type == "flat"),
+        format_func=lambda d: {
+            "south": "South (Optimal)",
+            "east_west": "East / West",
+            "north": "North",
+        }[d],
+    )
 
-with col_panel:
     panel_tier = st.selectbox(
-        "Panel tier (~2.0 m² per panel)",
+        "Solar Panel Tier",
         options=list(PANEL_TIERS.keys()),
         index=1,
-        format_func=lambda k: PANEL_TIERS[k]["name"],
+        format_func=lambda t: PANEL_TIERS[t]["name"],
     )
 
-with col_batt:
-    auto_batt = st.checkbox("Use automatic battery recommendation", value=True)
-    if auto_batt:
-        battery_input = None
+    st.subheader("3. Electricity Usage & Tariff")
+    use_exact_tariff = st.checkbox(
+        "I know my contract electricity rate (Arbeitspreis)",
+        value=False,
+        help="Check your electricity bill for 'Arbeitspreis' (ct/kWh). Unchecked uses your state's 2026 benchmark band.",
+    )
+
+    if use_exact_tariff:
+        custom_grid_price_ct = st.number_input(
+            "Contract unit rate / Arbeitspreis (ct/kWh)",
+            min_value=15.0,
+            max_value=80.0,
+            value=34.50,
+            step=0.10,
+            format="%.2f",
+        )
+        monthly_grundpreis_eur = st.number_input(
+            "Fixed monthly base fee / Grundpreis (€/month)",
+            min_value=0.0,
+            max_value=40.0,
+            value=12.50,
+            step=0.50,
+            help="Solar self-consumption saves your per-kWh Arbeitspreis, not the fixed monthly Grundpreis.",
+        )
     else:
-        battery_input = st.radio(
-            "Battery capacity (kWh)",
-            options=[0, 5, 10, 15],
-            index=2,
-            horizontal=True,
-            format_func=lambda x: "No Battery (0 kWh)" if x == 0 else f"{x} kWh",
-        )
+        custom_grid_price_ct = None
+        monthly_grundpreis_eur = 12.50
 
-try:
-    with st.spinner("Running 8,760-hour energy simulation..."):
-        res = run_feasibility_configurator(
-            postal_code=postal_code,
-            country=country,
-            roof_type=roof_type,
-            direction=direction,
-            roof_area_m2=roof_area_m2,
-            roof_preset=roof_preset,
-            annual_kwh=annual_kwh,
-            monthly_bill_eur=monthly_bill_eur,
-            household_people=household_people,
-            daytime_home=daytime_home,
-            has_ev=has_ev,
-            has_heat_pump=has_heat_pump,
-            panel_tier=panel_tier,
-            battery_kwh=battery_input,
-            old_fuse_box=old_fuse_box,
-        )
-
-    st.divider()
-    st.subheader(f"3. Results — {res['location']}")
-    st.caption(
-        f"State grid price band: **{res['state_grid_price_ct_kwh'][0]} – {res['state_grid_price_ct_kwh'][1]} ct/kWh** • "
-        f"Panels: **{res['panel_tier']}**"
+    usage_choice = st.radio(
+        "How do you want to enter consumption?",
+        options=["Annual usage (kWh/yr)", "Monthly bill (€/mo)"],
+        horizontal=True,
     )
-    st.info(res["recommendation_reason"])
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("System Size", f"{res['system_size_kwp']} kWp", f"{res['panel_count']} panels")
-    m2.metric("Battery", f"{res['selected_battery_kwh']} kWh", f"Self-sufficiency: {res['self_sufficiency_pct']}%")
-    m3.metric("Turnkey Cost", f"€{res['turnkey_cost_eur'][0]:,} – €{res['turnkey_cost_eur'][1]:,}", "0% VAT")
-    m4.metric("Payback", f"{res['payback_years'][0]} – {res['payback_years'][1]} yrs", f"{res['annual_yield_kwh']:,} kWh/yr")
+    if usage_choice == "Annual usage (kWh/yr)":
+        usage_mode = "kwh"
+        annual_kwh = st.number_input(
+            "Base household usage (kWh/yr)",
+            min_value=800,
+            max_value=25000,
+            value=3800,
+            step=100,
+        )
+        monthly_bill_eur = None
+    else:
+        usage_mode = "bill"
+        monthly_bill_eur = st.number_input(
+            "Monthly electricity payment / Abschlag (€/mo)",
+            min_value=25,
+            max_value=1500,
+            value=125,
+            step=5,
+        )
+        annual_kwh = None
 
-    f1, f2 = st.columns(2)
-    f1.metric("Annual Savings + Export", f"€{res['annual_savings_eur'][0]:,} – €{res['annual_savings_eur'][1]:,} / yr")
-    f2.metric("20-Year Net Profit", f"€{res['profit_20yr_eur'][0]:,} – €{res['profit_20yr_eur'][1]:,}")
+    st.subheader("4. Lifestyle & Future Loads")
+    daytime_home = st.checkbox("Someone is home during the day (Home office / family)", value=False)
+    has_ev = st.checkbox("Electric Vehicle charged at home (+2,800 kWh/yr)", value=False)
+    has_heat_pump = st.checkbox("Heat Pump heating (+3,500 kWh/yr)", value=False)
 
-    st.subheader("Battery Size Comparison (Same Roof & Panels)")
-    table_rows = [
+    run_btn = st.button("Calculate Feasibility", type="primary", use_container_width=True)
+
+
+# ==============================================================================
+# RUN SIMULATION & RENDER RESULTS
+# ==============================================================================
+if run_btn or "results" not in st.session_state:
+    try:
+        with st.spinner("Fetching EU PVGIS irradiance & simulating 8,760 hours..."):
+            st.session_state["results"] = run_feasibility_study(
+                postal_code=postal_code,
+                roof_size_key=roof_size_key,
+                custom_roof_area_m2=custom_roof_area_m2,
+                roof_type=roof_type,
+                direction=direction,
+                panel_tier=panel_tier,
+                usage_mode=usage_mode,
+                annual_kwh=annual_kwh,
+                monthly_bill_eur=monthly_bill_eur,
+                custom_grid_price_ct=custom_grid_price_ct,
+                monthly_grundpreis_eur=monthly_grundpreis_eur,
+                daytime_home=daytime_home,
+                has_ev=has_ev,
+                has_heat_pump=has_heat_pump,
+            )
+    except Exception as exc:
+        st.error(str(exc))
+        st.stop()
+
+res = st.session_state["results"]
+loc = res["location"]
+roof = res["roof"]
+cons = res["consumption"]
+rec = res["recommendation"]
+rec_sc = rec["scenario"]
+
+# Location & Tariff Banner
+if loc["grid_price_source"] == "user_contract":
+    tariff_text = f"Contract rate: **{loc['grid_price_low_eur']*100:.2f} ct/kWh**"
+else:
+    tariff_text = (
+        f"2026 {loc['state']} tariff range: "
+        f"**{loc['grid_price_low_eur']*100:.1f}–{loc['grid_price_high_eur']*100:.1f} ct/kWh**"
+    )
+
+st.info(
+    f"📍 **{loc['place']}, {loc['state']} ({loc['postal_code']})** | "
+    f"{tariff_text} | EEG feed-in tariff: **{loc['eeg_rate_ct']:.2f} ct/kWh**"
+)
+
+# Top KPI Cards
+col1, col2, col3, col4 = st.columns(4)
+col1.metric(
+    "Recommended System",
+    f"{roof['system_kwp']} kWp",
+    f"{roof['panel_count']} panels ({roof['usable_area_m2']} m² usable)",
+)
+col2.metric(
+    "Estimated Annual Yield",
+    f"{cons['annual_pv_yield_kwh']:,} kWh/yr",
+    f"{cons['specific_yield_kwh_per_kwp']:,} kWh/kWp",
+)
+col3.metric(
+    "Recommended Battery",
+    f"{rec['recommended_battery_kwh']} kWh",
+    f"{rec_sc['self_sufficiency_pct']}% self-sufficiency",
+)
+col4.metric(
+    "Estimated Payback",
+    f"{rec_sc['payback_low_yrs']}–{rec_sc['payback_high_yrs']} yrs",
+    f"€{rec_sc['savings_low_eur']:,}–€{rec_sc['savings_high_eur']:,}/yr saved",
+)
+
+st.success(f"💡 **Recommendation:** {rec['reason']}")
+
+# Scenario Comparison Table
+st.subheader("Battery Sizing Comparison (0 / 5 / 10 / 15 kWh)")
+rows = []
+for sc in res["scenarios"]:
+    rows.append(
         {
-            "Battery": f"{b_kwh} kWh" + (" (Recommended)" if b_kwh == res["recommended_battery_kwh"] else ""),
-            "Self-Sufficiency": f"{opt['self_sufficiency_pct']}%",
-            "Turnkey Cost": f"€{opt['turnkey_cost_eur'][0]:,} – €{opt['turnkey_cost_eur'][1]:,}",
-            "Annual Savings": f"€{opt['annual_savings_eur'][0]:,} – €{opt['annual_savings_eur'][1]:,}/yr",
-            "Payback": f"{opt['payback_years'][0]} – {opt['payback_years'][1]} yrs",
-            "20-Yr Profit": f"€{opt['profit_20yr_eur'][0]:,} – €{opt['profit_20yr_eur'][1]:,}",
+            "Battery": f"{sc['battery_kwh']} kWh" if sc["battery_kwh"] > 0 else "No Battery (0 kWh)",
+            "Turnkey Cost (0% VAT)": f"€{sc['capex_low_eur']:,} – €{sc['capex_high_eur']:,}",
+            "Self-Sufficiency": f"{sc['self_sufficiency_pct']}%",
+            "Self-Consumption": f"{sc['self_consumption_pct']}%",
+            "Annual Savings": f"€{sc['savings_low_eur']:,} – €{sc['savings_high_eur']:,}",
+            "Payback": f"{sc['payback_low_yrs']} – {sc['payback_high_yrs']} yrs",
+            "20-Yr Net Gain": f"€{sc['profit_20yr_low_eur']:,} – €{sc['profit_20yr_high_eur']:,}",
         }
-        for b_kwh, opt in res["all_battery_options"].items()
-    ]
-    st.dataframe(table_rows, width="stretch", hide_index=True)
+    )
 
-except ValueError as exc:
-    st.error(str(exc))
-except Exception as exc:
-    st.error(f"Simulation error: {exc}")
+st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+# Visual Comparison Charts
+chart_col1, chart_col2 = st.columns(2)
+
+with chart_col1:
+    st.subheader("Self-Sufficiency vs. Self-Consumption (%)")
+    chart_df = pd.DataFrame(
+        {
+            "Scenario": [f"{s['battery_kwh']} kWh" for s in res["scenarios"]],
+            "Self-Sufficiency (%)": [s["self_sufficiency_pct"] for s in res["scenarios"]],
+            "Self-Consumption (%)": [s["self_consumption_pct"] for s in res["scenarios"]],
+        }
+    ).set_index("Scenario")
+    st.bar_chart(chart_df)
+
+with chart_col2:
+    st.subheader("Annual Energy Split (Recommended Setup)")
+    split_df = pd.DataFrame(
+        {
+            "Category": ["Direct Solar Use", "Battery Discharge", "Grid Export", "Grid Import"],
+            "kWh/yr": [
+                rec_sc["direct_self_use_kwh"],
+                rec_sc["battery_self_use_kwh"],
+                rec_sc["grid_export_kwh"],
+                rec_sc["grid_import_kwh"],
+            ],
+        }
+    ).set_index("Category")
+    st.bar_chart(split_df)
+
+# Full Seasonal & 24-Hour Dispatch Visuals
+st.subheader("Monthly Energy Balance (Jan–Dec)")
+st.bar_chart(res["monthly_df"])
+
+st.subheader("Average 24-Hour Dispatch: Summer (July) vs. Winter (January)")
+day_col1, day_col2 = st.columns(2)
+with day_col1:
+    st.markdown("**Typical July Day (Avg. Hourly kW / kWh)**")
+    st.line_chart(res["summer_hourly_df"])
+with day_col2:
+    st.markdown("**Typical January Day (Avg. Hourly kW / kWh)**")
+    st.line_chart(res["winter_hourly_df"])
+
+st.caption(
+    "Note: Estimates use 2026 German residential turnkey market bands (0% VAT), EU PVGIS satellite weather data, "
+    "and BDEW h0_dyn standard household load profiles. Final binding prices depend on roof geometry, scaffolding, "
+    "cable routing, and meter cabinet (Zählerschrank) requirements."
+)
