@@ -5,6 +5,20 @@ from engine import PANEL_TIERS, ROOF_PRESETS_M2, run_feasibility_configurator
 st.set_page_config(page_title="Solar Check", page_icon="☀️", layout="wide")
 st.title("☀️ Solar & Battery Check for Your Home")
 
+MONTH_LABELS = {
+    "Jan": "01-Jan",
+    "Feb": "02-Feb",
+    "Mar": "03-Mar",
+    "Apr": "04-Apr",
+    "May": "05-May",
+    "Jun": "06-Jun",
+    "Jul": "07-Jul",
+    "Aug": "08-Aug",
+    "Sep": "09-Sep",
+    "Oct": "10-Oct",
+    "Nov": "11-Nov",
+    "Dec": "12-Dec",
+}
 MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 LOAD_PROFILES = {
@@ -62,10 +76,8 @@ def _ordered_monthly_df(monthly_df: pd.DataFrame) -> pd.DataFrame:
     df = monthly_df.copy()
     if isinstance(df.index, pd.DatetimeIndex):
         df.index = df.index.strftime("%b")
-    cat_index = pd.CategoricalIndex(df.index, categories=MONTH_ORDER, ordered=True)
-    df.index = cat_index
-    df = df.sort_index()
-    df.index = df.index.astype(str)
+    df = df.reindex([m for m in MONTH_ORDER if m in df.index])
+    df.index = [MONTH_LABELS.get(m, m) for m in df.index]
     df.index.name = "Month"
     return df
 
@@ -74,7 +86,6 @@ def _build_cumulative_cashflow_df(res: dict) -> pd.DataFrame:
     years = int(res["assumptions"]["analysis_years"])
     deg = float(res["assumptions"]["pv_annual_degradation"])
     deg_factor = (1.0 - (1.0 - deg) ** years) / max(deg, 1e-6)
-    # Average annual degradation multiplier across the analysis window
     avg_deg_mult = deg_factor / years
 
     batt_reserve = res["selected_battery_kwh"] * float(res["assumptions"]["battery_reserve_eur_per_kwh"])
