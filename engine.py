@@ -202,4 +202,4 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
     elif direction == "north":
         orientations = [(35, 0)]               # 35 deg North
     else:
-        raise ValueError(f"Invalid roof_type='{roof_type}' or direction='{direction
+        raise ValueError(f"Invalid roof_type='{roof_type}' or direction='{direction})
