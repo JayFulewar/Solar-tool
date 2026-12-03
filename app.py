@@ -338,8 +338,8 @@ try:
     st.divider()
     st.subheader(f"Results — {res['location']}")
     st.caption(
-        f"Data source: {res['yield_source']} | State grid tariff band: "
-        f"{res['state_grid_price_ct_kwh'][0]}–{res['state_grid_price_ct_kwh'][1]} ct/kWh | "
+        f"Data source: {res['yield_source']} | Load model: BDEW H0-style seasonal & day-type | "
+        f"State grid tariff band: {res['state_grid_price_ct_kwh'][0]}–{res['state_grid_price_ct_kwh'][1]} ct/kWh | "
         f"Roof area: {active_area_m2:.0f} m² | Load requirement: {res['inferred_annual_load_kwh']:,} kWh/yr"
     )
 
@@ -384,51 +384,4 @@ try:
             st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
             _render_grouped_month_bar(
                 monthly_df,
-                ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"],
-                height=300,
-            )
-
-        with g2:
-            st.markdown(f"**Battery Sizing Comparison (★ Recommended: {res['recommended_battery_kwh']} kWh)**")
-            styled_batt = _build_styled_battery_table(
-                res["all_battery_options"], res["recommended_battery_kwh"]
-            )
-            st.dataframe(styled_batt, use_container_width=True, hide_index=True, height=210)
-
-        st.divider()
-        st.markdown("**20-Year Cumulative Net Cash Flow (Midpoint Estimate)**")
-        cashflow_df = _build_cumulative_cashflow_df(res)
-        st.line_chart(cashflow_df, height=300)
-
-        monthly_grid_df = pd.DataFrame(
-            {
-                "Self-Used Solar (kWh)": monthly_df["Self-Used Solar (kWh)"],
-                "Grid Export (kWh)": monthly_df["Grid Export (kWh)"],
-                "Est. Grid Import (kWh)": (
-                    monthly_df["Household Load (kWh)"] - monthly_df["Self-Used Solar (kWh)"]
-                ).clip(lower=0.0),
-            },
-            index=monthly_df.index,
-        )
-        monthly_grid_df.index.name = "Month"
-        st.markdown("**Monthly Self-Use vs. Grid Export & Grid Import (kWh)**")
-        _render_grouped_month_bar(
-            monthly_grid_df,
-            ["Self-Used Solar (kWh)", "Grid Export (kWh)", "Est. Grid Import (kWh)"],
-            height=300,
-        )
-
-    with st.expander("Key Engineering & Economic Assumptions"):
-        assump = res["assumptions"]
-        st.markdown(
-            f"""
-- **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
-- **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
-- **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve (conservative bound)
-- **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
-- **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp (EEG 2023 surplus rates, 1 Aug – 31 Dec 2026)
-            """
-        )
-
-except Exception as exc:
-    st.error(f"Error: {exc}")
+                ["PV
