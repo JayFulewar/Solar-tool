@@ -81,6 +81,16 @@ PACKING_FACTOR = {
 }
 
 
+def _safe_round_int(value: float, default: int = 0) -> int:
+    try:
+        val = float(value)
+        if not math.isfinite(val):
+            return default
+        return int(round(val))
+    except (TypeError, ValueError):
+        return default
+
+
 # ==============================================================================
 # 2. LOCATION, TARIFF & ROOF SIZING
 # ==============================================================================
@@ -169,8 +179,8 @@ def size_roof_system(
         "panel_wp": tier["panel_wp"],
         "panel_count": panel_count,
         "system_kwp": system_kwp,
-        "pv_cost_low_eur": round(system_kwp * tier["cost_per_kwp"][0]),
-        "pv_cost_high_eur": round(system_kwp * tier["cost_per_kwp"][1]),
+        "pv_cost_low_eur": _safe_round_int(system_kwp * tier["cost_per_kwp"][0]),
+        "pv_cost_high_eur": _safe_round_int(system_kwp * tier["cost_per_kwp"][1]),
     }
 
 
@@ -191,36 +201,49 @@ def calculate_eeg_rate(system_kwp: float) -> float:
 
 def _align_pvgis_to_local_year(series: pd.Series, year: int = 2023) -> np.ndarray:
     """
-    Converts a PVGIS UTC hourly Series to Europe/Berlin local time and maps it onto
-    an 8,760-hour local clock index (Jan 1 00:00 .. Dec 31 23:00) so solar generation
-    aligns with local German household demand curves.
+    Converts a PVGIS UTC hourly Series (whose timestamps carry :10/:30 offsets)
+    to Europe/Berlin local wall-clock hours (Jan 1 00:00 .. Dec 31 23:00).
     """
-    local_index = pd.date_range(f"{year}-01-01 00:00", periods=8760, freq="1h", tz="Europe/Berlin")
-    s = series.copy()
+    s = pd.to_numeric(series, errors="coerce").astype(float)
 
     if isinstance(s.index, pd.DatetimeIndex):
         if s.index.tz is None:
             s.index = s.index.tz_localize("UTC")
-        s_berlin = s.tz_convert("Europe/Berlin")
-        # Reindex onto local_index via nearest/exact timestamp alignment; fill any DST edge gap
-        aligned = s_berlin.reindex(local_index).interpolate(method="time").bfill().ffill()
-        return aligned.to_numpy(dtype=float)[:8760]
+        else:
+            s.index = s.index.tz_convert("UTC")
 
-    return s.to_numpy(dtype=float)[:8760]
+        # Convert UTC -> Europe/Berlin, floor :10/:30 minute offsets to exact local hour
+        s_berlin = s.tz_convert("Europe/Berlin")
+        local_wall_index = s_berlin.index.floor("1h").tz_localize(None)
+        s_local = pd.Series(s_berlin.to_numpy(dtype=float), index=local_wall_index)
+        s_local = s_local[~s_local.index.duplicated(keep="first")].sort_index()
+
+        target_index = pd.date_range(f"{year}-01-01 00:00", periods=8760, freq="1h")
+        aligned = s_local.reindex(target_index).interpolate(method="linear").bfill().ffill()
+        arr = aligned.to_numpy(dtype=float)[:8760]
+    else:
+        arr = s.to_numpy(dtype=float)[:8760]
+
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if len(arr) < 8760:
+        arr = np.pad(arr, (0, 8760 - len(arr)), mode="edge")
+    return arr[:8760]
 
 
 def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str) -> np.ndarray:
     """
     Returns an 8,760-element numpy array of hourly AC output (kW per 1 kWp installed)
     in Europe/Berlin local clock time from EU PVGIS. Caches results on disk.
-    Raises RuntimeError if PVGIS cannot be reached.
+    Raises RuntimeError if PVGIS cannot be reached or returns invalid data.
     """
-    cache_key = f"berlin_v1_{round(lat, 2)}_{round(lon, 2)}_{roof_type}_{direction}"
+    cache_key = f"berlin_v2_{round(lat, 2)}_{round(lon, 2)}_{roof_type}_{direction}"
     cache_hash = hashlib.md5(cache_key.encode()).hexdigest()[:12]
     cache_file = CACHE_DIR / f"pv_{cache_hash}.npy"
 
     if cache_file.exists():
-        return np.load(cache_file)
+        cached = np.load(cache_file)
+        if len(cached) == 8760 and np.isfinite(cached).all() and float(cached.sum()) > 100.0:
+            return cached
 
     if roof_type == "flat":
         orientations = [(12, 90), (12, 270)]   # 12 deg East-West sawtooth
@@ -252,6 +275,9 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
             hourly_curves.append(_align_pvgis_to_local_year(kw_series, year=2023))
 
         profile = np.mean(hourly_curves, axis=0)
+        if not np.isfinite(profile).all() or float(profile.sum()) <= 100.0:
+            raise ValueError("PVGIS returned empty or invalid irradiance values.")
+
         np.save(cache_file, profile)
         return profile
     except Exception as exc:
@@ -284,7 +310,10 @@ def build_hourly_load(
         feb29 = (hourly_series.index.month == 2) & (hourly_series.index.day == 29)
         hourly_series = hourly_series[~feb29]
 
-    load_kw = hourly_series.to_numpy(dtype=float)[:8760]
+    load_kw = np.nan_to_num(hourly_series.to_numpy(dtype=float)[:8760], nan=0.0)
+    if float(load_kw.sum()) <= 0.0:
+        raise RuntimeError("Failed to generate BDEW h0_dyn household load profile.")
+    load_kw = load_kw * (float(annual_kwh) / float(load_kw.sum()))
 
     # Shift ~12% of base household load toward daytime hours if home during the day
     if daytime_home:
@@ -316,7 +345,7 @@ def build_hourly_load(
         hp_shape = seasonal_weight * daily_weight
         load_kw += hp_shape * (3500.0 / hp_shape.sum())
 
-    return load_kw
+    return np.nan_to_num(load_kw, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def simulate_energy_flow(
@@ -431,16 +460,16 @@ def evaluate_scenario(
     payback_high = round(capex_high / savings_low, 1) if savings_low > 0 else 99.0
 
     om_20yr = 1500.0 if batt_kwh == 0 else 2000.0
-    profit_20yr_low = round((savings_low * 20.0) - capex_high - om_20yr)
-    profit_20yr_high = round((savings_high * 20.0) - capex_low - om_20yr)
+    profit_20yr_low = _safe_round_int((savings_low * 20.0) - capex_high - om_20yr)
+    profit_20yr_high = _safe_round_int((savings_high * 20.0) - capex_low - om_20yr)
 
     return {
         **energy,
-        "capex_low_eur": round(capex_low),
-        "capex_high_eur": round(capex_high),
-        "eeg_income_eur": round(eeg_income),
-        "savings_low_eur": round(savings_low),
-        "savings_high_eur": round(savings_high),
+        "capex_low_eur": _safe_round_int(capex_low),
+        "capex_high_eur": _safe_round_int(capex_high),
+        "eeg_income_eur": _safe_round_int(eeg_income),
+        "savings_low_eur": _safe_round_int(savings_low),
+        "savings_high_eur": _safe_round_int(savings_high),
         "payback_low_yrs": payback_low,
         "payback_high_yrs": payback_high,
         "profit_20yr_low_eur": profit_20yr_low,
@@ -533,7 +562,7 @@ def run_feasibility_study(
         panel_tier=panel_tier,
     )
     unit_pv = fetch_unit_pv_profile(loc["lat"], loc["lon"], roof_type, direction)
-    pv_kw = unit_pv * roof["system_kwp"]
+    pv_kw = np.nan_to_num(unit_pv * roof["system_kwp"], nan=0.0, posinf=0.0, neginf=0.0)
 
     # 4. BDEW h0_dyn hourly load profile
     load_kw = build_hourly_load(
@@ -622,6 +651,8 @@ def run_feasibility_study(
     )
     winter_soc_df.index.name = "Hour"
 
+    spec_yield = (annual_pv_yield_kwh / roof["system_kwp"]) if roof["system_kwp"] > 0 else 0.0
+
     return {
         "location": {
             **loc,
@@ -633,10 +664,10 @@ def run_feasibility_study(
         "roof": roof,
         "consumption": {
             "usage_mode": usage_mode,
-            "base_annual_kwh": round(base_annual_kwh),
-            "total_annual_load_kwh": round(total_annual_load_kwh),
-            "annual_pv_yield_kwh": round(annual_pv_yield_kwh),
-            "specific_yield_kwh_per_kwp": round(annual_pv_yield_kwh / roof["system_kwp"]),
+            "base_annual_kwh": _safe_round_int(base_annual_kwh),
+            "total_annual_load_kwh": _safe_round_int(total_annual_load_kwh),
+            "annual_pv_yield_kwh": _safe_round_int(annual_pv_yield_kwh),
+            "specific_yield_kwh_per_kwp": _safe_round_int(spec_yield),
         },
         "scenarios": scenarios,
         "recommendation": recommendation,
