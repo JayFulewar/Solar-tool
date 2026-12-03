@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Upgraded PV + BESS feasibility engine with explicit engineering assumptions."""
+"""PV + BESS feasibility engine with explicit engineering assumptions."""
 
 import hashlib
 import logging
@@ -71,7 +71,6 @@ BATTERY_PRICES_EUR = {
     15: (4800.0, 6900.0),
 }
 
-# State-level German household retail grid price bands (EUR/kWh, low vs. high supplier band)
 STATE_GRID_PRICE_BAND_EUR = {
     "Bayern": (0.320, 0.408),
     "Baden-Württemberg": (0.340, 0.423),
@@ -92,20 +91,28 @@ STATE_GRID_PRICE_BAND_EUR = {
 }
 DEFAULT_GRID_PRICE_BAND_EUR = (0.334, 0.413)
 
-# Statutory EEG partial feed-in tariff tiers (Aug 2026 - Jan 2027 commissioning window)
 EEG_RATE_UP_TO_10KWP = 0.0770  # 7.70 ct/kWh
 EEG_RATE_10_TO_40KWP = 0.0666  # 6.66 ct/kWh pro-rata above 10 kWp
+
+_NOMINATIM_CACHE: dict[str, pgeocode.Nominatim] = {}
 
 
 # ==============================================================================
 # 2. LOCATION RESOLUTION
 # ==============================================================================
 
+def _get_nominatim(country: str) -> pgeocode.Nominatim:
+    code = country.lower()
+    if code not in _NOMINATIM_CACHE:
+        _NOMINATIM_CACHE[code] = pgeocode.Nominatim(code)
+    return _NOMINATIM_CACHE[code]
+
+
 def resolve_location(postal_code: str, country: str = "DE") -> dict:
     code = str(postal_code).strip()
     if not code:
         raise ValueError("Postal code cannot be empty.")
-    nomi = pgeocode.Nominatim(country.lower())
+    nomi = _get_nominatim(country)
     loc = nomi.query_postal_code(code)
     if pd.isna(loc.latitude) or pd.isna(loc.longitude):
         raise ValueError(f"Could not resolve postal code '{postal_code}' in '{country}'.")
@@ -120,7 +127,6 @@ def resolve_location(postal_code: str, country: str = "DE") -> dict:
 
 
 def get_state_grid_band(state_name: str) -> tuple[float, float]:
-    """Matches German state name (including common English/ASCII spellings) to price band."""
     if state_name in STATE_GRID_PRICE_BAND_EUR:
         return STATE_GRID_PRICE_BAND_EUR[state_name]
 
@@ -146,27 +152,20 @@ def get_state_grid_band(state_name: str) -> tuple[float, float]:
 # 3. CACHED PVGIS 8,760-HOUR SOLAR YIELD (1 kWp REFERENCE)
 # ==============================================================================
 
-def _align_to_8760_local_hours(series_kw: pd.Series, tz_name: str = "Europe/Berlin") -> np.ndarray:
-    """Converts UTC-indexed hourly data to local time and aligns to a clean 8,760-hour year."""
+def _align_to_8760_hours(series_kw: pd.Series) -> np.ndarray:
+    """Aligns hourly PVGIS output onto a clean 8,760-hour non-leap sequence."""
     idx = pd.to_datetime(series_kw.index)
-    if idx.tz is None:
-        idx = idx.tz_localize("UTC")
-    local_series = pd.Series(series_kw.to_numpy(dtype=float), index=idx).tz_convert(tz_name)
-
-    non_leap = local_series[~((local_series.index.month == 2) & (local_series.index.day == 29))]
-    values = non_leap.to_numpy(dtype=float)
+    s = pd.Series(series_kw.to_numpy(dtype=float), index=idx)
+    s = s[~((s.index.month == 2) & (s.index.day == 29))]
+    values = np.clip(s.to_numpy(dtype=float), 0.0, None)
     if len(values) >= 8760:
-        return np.clip(values[:8760], 0.0, None)
+        return values[:8760]
     padded = np.zeros(8760, dtype=float)
-    padded[: len(values)] = np.clip(values, 0.0, None)
+    padded[: len(values)] = values
     return padded
 
 
 def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str) -> tuple[np.ndarray, str, bool]:
-    """
-    Returns (8760-element kW per 1 kWp AC output array, status_label, pvgis_available).
-    Caches PVGIS results on disk by rounded coordinates, orientation, and PVGIS parameters.
-    """
     if roof_type == "flat":
         orientations = [(12.0, 90.0), (12.0, 270.0)]
     elif direction == "south":
@@ -179,7 +178,7 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
         raise ValueError(f"Invalid roof_type='{roof_type}' or direction='{direction}'.")
 
     cache_key = (
-        f"v2|{round(lat, 2)}|{round(lon, 2)}|{roof_type}|{direction}|"
+        f"v4|{round(lat, 2)}|{round(lon, 2)}|{roof_type}|{direction}|"
         f"{PVGIS_START_YEAR}-{PVGIS_END_YEAR}|loss={PV_SYSTEM_LOSS_PCT}"
     )
     cache_hash = hashlib.md5(cache_key.encode()).hexdigest()[:12]
@@ -203,7 +202,7 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
                 loss=PV_SYSTEM_LOSS_PCT,
                 components=False,
             )
-            aligned_kw = _align_to_8760_local_hours(data["P"] / 1000.0)
+            aligned_kw = _align_to_8760_hours(data["P"] / 1000.0)
             hourly_curves.append(aligned_kw)
 
         profile = np.mean(hourly_curves, axis=0)
@@ -239,7 +238,6 @@ def build_hourly_load(
     has_ev: bool = False,
     has_heat_pump: bool = False,
 ) -> np.ndarray:
-    """Generates an 8,760-hour German residential electricity demand curve (kWh/h)."""
     hours = np.arange(8760)
     day_of_year = hours // 24
     hour_of_day = hours % 24
@@ -278,8 +276,7 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
     eta_c = ASSUMPTIONS["charge_eff"]
     eta_d = ASSUMPTIONS["discharge_eff"]
 
-    initial_soc = usable_cap * 0.30
-    soc = initial_soc
+    soc = usable_cap * 0.30
     direct_self_use = 0.0
     batt_discharge_total = 0.0
     grid_export = 0.0
@@ -295,18 +292,16 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
         surplus = pv - direct
         deficit = load - direct
 
-        charged_this_hr = 0.0
         discharged_this_hr = 0.0
 
         if surplus > 0.0 and usable_cap > 0.0:
             charge_in = min(surplus, max_power, max(0.0, (usable_cap - soc) / eta_c))
             soc += charge_in * eta_c
-            charged_this_hr = charge_in
             exported_this_hr = surplus - charge_in
-            grid_export += exported_this_hr
         else:
             exported_this_hr = surplus
-            grid_export += exported_this_hr
+
+        grid_export += exported_this_hr
 
         if deficit > 0.0 and usable_cap > 0.0:
             discharge_out = min(deficit, max_power, max(0.0, soc * eta_d))
@@ -322,18 +317,17 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
         hourly_grid_import[idx] = imported_this_hr
         hourly_soc_kwh[idx] = soc
 
-    net_stored_kwh = max(0.0, (soc - initial_soc) * eta_d)
+    served_self_use = direct_self_use + batt_discharge_total
     total_pv = float(pv_kw.sum())
     total_load = float(load_kw.sum())
-    total_self_use = direct_self_use + batt_discharge_total + net_stored_kwh
 
     return {
         "total_pv_kwh": total_pv,
         "total_load_kwh": total_load,
-        "self_used_kwh": total_self_use,
+        "self_used_kwh": float(served_self_use),
         "exported_kwh": float(grid_export),
         "imported_kwh": float(hourly_grid_import.sum()),
-        "self_sufficiency_pct": (total_self_use / max(total_load, 1e-6)) * 100.0,
+        "self_sufficiency_pct": (served_self_use / max(total_load, 1e-6)) * 100.0,
         "hourly_self_used_kw": hourly_self_used,
         "hourly_export_kw": hourly_export,
         "hourly_grid_import_kw": hourly_grid_import,
@@ -364,6 +358,7 @@ def _evaluate_battery_option(
     fuse_box_low: float,
     fuse_box_high: float,
     cost_per_kwp_band: tuple[float, float],
+    has_yield_data: bool,
 ) -> dict:
     flow = simulate_energy_flow(pv_kw, load_kw, float(battery_kwh))
     batt_low, batt_high = BATTERY_PRICES_EUR[battery_kwh]
@@ -374,31 +369,42 @@ def _evaluate_battery_option(
     cost_low = pv_capex_low + batt_low + fuse_box_low
     cost_high = pv_capex_high + batt_high + fuse_box_high
 
-    eeg_income = calculate_eeg_revenue(flow["exported_kwh"], exact_kwp)
-    gross_savings_low = (flow["self_used_kwh"] * grid_low) + eeg_income
-    gross_savings_high = (flow["self_used_kwh"] * grid_high) + eeg_income
-
     om_low = pv_capex_low * ASSUMPTIONS["annual_om_pct_min"]
     om_high = pv_capex_high * ASSUMPTIONS["annual_om_pct_max"]
-    net_yr1_low = max(1.0, gross_savings_low - om_high)
-    net_yr1_high = max(1.0, gross_savings_high - om_low)
-
-    payback_fast = cost_low / net_yr1_high
-    payback_slow = cost_high / net_yr1_low
-
     years = ASSUMPTIONS["analysis_years"]
     deg = ASSUMPTIONS["pv_annual_degradation"]
     deg_factor = (1.0 - (1.0 - deg) ** years) / max(deg, 1e-6)
     batt_reserve = battery_kwh * ASSUMPTIONS["battery_reserve_eur_per_kwh"]
 
-    cum_savings_low = (gross_savings_low * (deg_factor / years)) - (om_high * years) - batt_reserve
-    cum_savings_high = (gross_savings_high * (deg_factor / years)) - (om_low * years) - batt_reserve
+    if not has_yield_data:
+        return {
+            "battery_kwh": battery_kwh,
+            "annual_yield_kwh": 0,
+            "self_sufficiency_pct": 0,
+            "turnkey_cost_eur": (int(round(cost_low, -2)), int(round(cost_high, -2))),
+            "annual_savings_eur": (0, 0),
+            "payback_years": (0.0, 0.0),
+            "profit_20yr_eur": (0, 0),
+            "_raw_cost_mid": (cost_low + cost_high) / 2.0,
+            "_raw_savings_mid": 0.0,
+            "_flow": flow,
+        }
+
+    eeg_income = calculate_eeg_revenue(flow["exported_kwh"], exact_kwp)
+    gross_savings_low = (flow["self_used_kwh"] * grid_low) + eeg_income
+    gross_savings_high = (flow["self_used_kwh"] * grid_high) + eeg_income
+
+    net_yr1_low = gross_savings_low - om_high
+    net_yr1_high = gross_savings_high - om_low
+
+    payback_fast = cost_low / net_yr1_high if net_yr1_high > 0 else float("inf")
+    payback_slow = cost_high / net_yr1_low if net_yr1_low > 0 else float("inf")
+
+    cum_savings_low = (gross_savings_low * deg_factor) - (om_high * years) - batt_reserve
+    cum_savings_high = (gross_savings_high * deg_factor) - (om_low * years) - batt_reserve
 
     profit_20yr_low = cum_savings_low - cost_high
     profit_20yr_high = cum_savings_high - cost_low
-
-    raw_cost_mid = (cost_low + cost_high) / 2.0
-    raw_savings_mid = (net_yr1_low + net_yr1_high) / 2.0
 
     return {
         "battery_kwh": battery_kwh,
@@ -406,10 +412,13 @@ def _evaluate_battery_option(
         "self_sufficiency_pct": round(flow["self_sufficiency_pct"]),
         "turnkey_cost_eur": (int(round(cost_low, -2)), int(round(cost_high, -2))),
         "annual_savings_eur": (int(round(net_yr1_low)), int(round(net_yr1_high))),
-        "payback_years": (round(payback_fast, 1), round(payback_slow, 1)),
+        "payback_years": (
+            round(payback_fast, 1) if np.isfinite(payback_fast) else 999.0,
+            round(payback_slow, 1) if np.isfinite(payback_slow) else 999.0,
+        ),
         "profit_20yr_eur": (int(round(profit_20yr_low, -2)), int(round(profit_20yr_high, -2))),
-        "_raw_cost_mid": raw_cost_mid,
-        "_raw_savings_mid": raw_savings_mid,
+        "_raw_cost_mid": (cost_low + cost_high) / 2.0,
+        "_raw_savings_mid": (net_yr1_low + net_yr1_high) / 2.0,
         "_flow": flow,
     }
 
@@ -420,8 +429,10 @@ def recommend_battery_size(
     daytime_home: bool,
     has_ev: bool,
     has_heat_pump: bool,
+    has_yield_data: bool = True,
 ) -> tuple[int, str]:
-    base = next(c for c in candidates if c["battery_kwh"] == 0)
+    if not has_yield_data:
+        return 0, "PVGIS is not working — battery sizing recommendation is paused until yield data is available."
 
     if exact_kwp < 3.5:
         return (
@@ -429,44 +440,43 @@ def recommend_battery_size(
             "Recommended: No Battery (0 kWh) — system size is small, so skipping storage keeps upfront cost low and payback fastest.",
         )
 
+    ordered = sorted(candidates, key=lambda c: c["battery_kwh"])
+    prev_cand = ordered[0]
     best_kwh = 0
     best_reason = "Recommended: No Battery (0 kWh) — solar-only gives the fastest payback for your usage pattern."
-    max_allowed_payback = 10.0 if (has_heat_pump or daytime_home) else 11.5
+    max_step_payback = 10.0 if (has_heat_pump or daytime_home) else 11.5
 
-    for cand in candidates:
+    for cand in ordered[1:]:
         b_kwh = cand["battery_kwh"]
-        if b_kwh == 0:
+        step_cost = cand["_raw_cost_mid"] - prev_cand["_raw_cost_mid"]
+        step_savings = cand["_raw_savings_mid"] - prev_cand["_raw_savings_mid"]
+        if step_savings <= 10.0 or step_cost <= 0.0:
             continue
 
-        extra_cost = cand["_raw_cost_mid"] - base["_raw_cost_mid"]
-        extra_annual_savings = cand["_raw_savings_mid"] - base["_raw_savings_mid"]
-        if extra_annual_savings <= 10.0 or extra_cost <= 0.0:
-            continue
-
-        marginal_payback = extra_cost / extra_annual_savings
-        if marginal_payback <= max_allowed_payback:
+        step_payback = step_cost / step_savings
+        if step_payback <= max_step_payback:
             best_kwh = b_kwh
+            prev_cand = cand
             if has_ev and b_kwh >= 10:
                 best_reason = (
                     f"Recommended: {b_kwh} kWh Battery — shifts daytime PV surplus toward evening household and EV loads "
-                    f"(~{cand['self_sufficiency_pct']}% self-sufficiency; marginal storage payback ~{marginal_payback:.1f} yrs)."
+                    f"(~{cand['self_sufficiency_pct']}% self-sufficiency; incremental step payback ~{step_payback:.1f} yrs)."
                 )
             elif has_heat_pump:
                 best_reason = (
-                    f"Recommended: {b_kwh} kWh Battery — buffers shoulder-season PV surplus while keeping marginal storage payback "
-                    f"within threshold (~{marginal_payback:.1f} yrs; ~{cand['self_sufficiency_pct']}% self-sufficiency)."
+                    f"Recommended: {b_kwh} kWh Battery — buffers shoulder-season PV surplus while keeping incremental step payback "
+                    f"within threshold (~{step_payback:.1f} yrs; ~{cand['self_sufficiency_pct']}% self-sufficiency)."
                 )
             else:
                 best_reason = (
-                    f"Recommended: {b_kwh} kWh Battery — raises self-sufficiency from {base['self_sufficiency_pct']}% "
-                    f"to ~{cand['self_sufficiency_pct']}% with a marginal storage payback of ~{marginal_payback:.1f} yrs."
+                    f"Recommended: {b_kwh} kWh Battery — raises self-sufficiency to ~{cand['self_sufficiency_pct']}% "
+                    f"with an incremental step payback of ~{step_payback:.1f} yrs."
                 )
 
     return best_kwh, best_reason
 
 
 def build_monthly_summary_df(pv_kw: np.ndarray, load_kw: np.ndarray, flow: dict) -> pd.DataFrame:
-    """Aggregates 8,760-hour PV, load, self-use, and export into 12 calendar months."""
     idx = pd.date_range("2023-01-01", periods=8760, freq="h")
     df = pd.DataFrame(
         {
@@ -539,6 +549,7 @@ def run_feasibility_configurator(
             fuse_box_low=fuse_box_low,
             fuse_box_high=fuse_box_high,
             cost_per_kwp_band=tier["cost_per_kwp"],
+            has_yield_data=pvgis_available,
         )
         for b_size in (0, 5, 10, 15)
     ]
@@ -549,6 +560,7 @@ def run_feasibility_configurator(
         daytime_home=daytime_home,
         has_ev=has_ev,
         has_heat_pump=has_heat_pump,
+        has_yield_data=pvgis_available,
     )
 
     selected_kwh = recommended_kwh if battery_kwh is None else int(battery_kwh)
