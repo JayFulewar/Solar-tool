@@ -119,23 +119,60 @@ def get_state_grid_band(state_name: str) -> tuple[float, float]:
 # 3. CACHED PVGIS 8,760-HOUR SOLAR YIELD (1 kWp REFERENCE)
 # ==============================================================================
 
-def _synthetic_german_pv_fallback(lat: float, roof_type: str, direction: str) -> np.ndarray:
-    """Offline fallback if PVGIS API is unreachable."""
-    hours = np.arange(8760)
-    day = hours // 24
-    hour = hours % 24
+# ==============================================================================
+# 3. CACHED PVGIS 8,760-HOUR SOLAR YIELD (1 kWp REFERENCE)
+# ==============================================================================
 
-    seasonal = 0.45 + 0.55 * np.sin(np.pi * np.clip((day - 80) / 365.0, 0, 1)) ** 2
-    daily = np.exp(-0.5 * ((hour - 12.5) / 3.0) ** 2)
-    daily[(hour < 5) | (hour > 20)] = 0.0
+def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str) -> np.ndarray:
+    """
+    Returns an 8,760-element numpy array of hourly AC output (kW per 1 kWp installed)
+    from the EU PVGIS API. Caches results on disk by rounded coordinates + orientation.
+    Raises RuntimeError if PVGIS cannot be reached.
+    """
+    cache_key = f"{round(lat, 2)}_{round(lon, 2)}_{roof_type}_{direction}"
+    cache_hash = hashlib.md5(cache_key.encode()).hexdigest()[:12]
+    cache_file = CACHE_DIR / f"pv_{cache_hash}.npy"
 
-    dir_factor = {"south": 1.0, "east_west": 0.82, "north": 0.54}.get(direction, 0.85)
+    if cache_file.exists():
+        return np.load(cache_file)
+
     if roof_type == "flat":
-        dir_factor = 0.86
+        orientations = [(12, 90), (12, 270)]   # 12 deg East-West sawtooth
+    elif direction == "south":
+        orientations = [(35, 180)]             # 35 deg South (pvlib: 180 = South)
+    elif direction == "east_west":
+        orientations = [(35, 90), (35, 270)]   # 35 deg split East & West
+    elif direction == "north":
+        orientations = [(35, 0)]               # 35 deg North
+    else:
+        raise ValueError(f"Invalid roof_type='{roof_type}' or direction='{direction}'.")
 
-    raw = seasonal * daily
-    target_yield = (1030.0 - (lat - 48.0) * 18.0) * dir_factor
-    return raw * (target_yield / raw.sum())
+    try:
+        hourly_curves = []
+        for tilt, azimuth in orientations:
+            data, _ = pvlib.iotools.get_pvgis_hourly(
+                latitude=lat,
+                longitude=lon,
+                start=2023,
+                end=2023,
+                surface_tilt=tilt,
+                surface_azimuth=azimuth,
+                pvcalculation=True,
+                peakpower=1.0,
+                loss=10.0,
+                components=False,
+            )
+            kw = (data["P"].values[:8760]) / 1000.0
+            hourly_curves.append(kw)
+
+        profile = np.mean(hourly_curves, axis=0)
+        np.save(cache_file, profile)
+        return profile
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not fetch real solar data from PVGIS right now ({exc}). "
+            "Please wait a few seconds and try again."
+        ) from exc
 
 
 def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str) -> np.ndarray:
