@@ -1,4 +1,5 @@
 import pandas as pd
+import altair as alt
 import streamlit as st
 from engine import (
     PANEL_TIERS,
@@ -266,29 +267,22 @@ with chart_col2:
 
 # Full Seasonal & 24-Hour Dispatch Visuals
 st.subheader("Monthly Energy Balance (Jan–Dec)")
-st.bar_chart(res["monthly_df"])
-
-st.subheader("Average 24-Hour Power Flow: PV Generation vs. Household Load (kW)")
-day_col1, day_col2 = st.columns(2)
-with day_col1:
-    st.markdown("**Typical July Day (Avg. Hourly kW)**")
-    st.line_chart(res["summer_power_df"])
-with day_col2:
-    st.markdown("**Typical January Day (Avg. Hourly kW)**")
-    st.line_chart(res["winter_power_df"])
-
-if rec["recommended_battery_kwh"] > 0:
-    st.subheader(
-        f"Average 24-Hour Stored Battery Charge ({rec['recommended_battery_kwh']} kWh Setup, kWh)"
+monthly_plot_df = res["monthly_df"].reset_index(names="Month").melt(
+    id_vars="Month",
+    var_name="Category",
+    value_name="kWh",
+)
+monthly_chart = (
+    alt.Chart(monthly_plot_df)
+    .mark_bar()
+    .encode(
+        x=alt.X("Month:N", sort=None, title="Month"),
+        y=alt.Y("kWh:Q", title="Energy (kWh)"),
+        color=alt.Color("Category:N", title="Energy Flow"),
+        tooltip=["Month", "Category", "kWh"],
     )
-    soc_col1, soc_col2 = st.columns(2)
-    with soc_col1:
-        st.markdown("**Typical July Day (Avg. Stored kWh)**")
-        st.line_chart(res["summer_soc_df"])
-    with soc_col2:
-        st.markdown("**Typical January Day (Avg. Stored kWh)**")
-        st.line_chart(res["winter_soc_df"])
-
+)
+st.altair_chart(monthly_chart, width="stretch")
 st.caption(
     "Note: Estimates use 2026 German residential turnkey market bands (0% VAT), EU PVGIS satellite weather data "
     "aligned to Europe/Berlin local time, and BDEW h0_dyn standard household load profiles. Final binding prices "
