@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import math
 from pathlib import Path
@@ -14,9 +15,13 @@ from oemof.demand import bdew
 CACHE_DIR = Path("./pvgis_cache")
 CACHE_DIR.mkdir(exist_ok=True)
 
-# Statutory EEG partial feed-in tariff tiers (from 1 Aug 2026)
+# Statutory EEG partial feed-in tariff tiers (1 Aug – 31 Dec 2026)
 EEG_RATE_UP_TO_10KWP = 0.0770          # 7.70 ct/kWh
 EEG_RATE_10_TO_40KWP = 0.0666          # 6.66 ct/kWh pro-rata above 10 kWp
+
+# Additional annual load blocks (kWh/yr)
+EV_ANNUAL_KWH = 2800.0
+HP_ANNUAL_KWH = 3500.0
 
 # 2026 German residential retail electricity price bands by Bundesland (EUR/kWh)
 STATE_GRID_PRICE_BAND_EUR = {
@@ -39,7 +44,7 @@ STATE_GRID_PRICE_BAND_EUR = {
 }
 DEFAULT_GRID_PRICE_BAND_EUR = (0.334, 0.413)
 
-# Turnkey residential PV benchmarks in Germany (0% VAT, EUR/kWp)
+# Turnkey residential PV benchmarks in Germany (0% VAT <= 30 kWp, EUR/kWp)
 PANEL_TIERS = {
     "standard": {
         "name": "Standard TOPCon (430 Wp)",
@@ -95,8 +100,13 @@ def _safe_round_int(value: float, default: int = 0) -> int:
 # 2. LOCATION, TARIFF & ROOF SIZING
 # ==============================================================================
 
+@functools.lru_cache(maxsize=8)
+def _get_nominatim(country_code: str):
+    return pgeocode.Nominatim(country_code)
+
+
 def resolve_location(postal_code: str, country: str = "DE") -> dict:
-    nomi = pgeocode.Nominatim(country.lower())
+    nomi = _get_nominatim(country.lower())
     loc = nomi.query_postal_code(str(postal_code).strip())
     if pd.isna(loc.latitude) or pd.isna(loc.longitude):
         raise ValueError(f"Could not resolve postal code '{postal_code}' in '{country}'.")
@@ -155,8 +165,10 @@ def size_roof_system(
         raise ValueError(f"Invalid panel_tier='{panel_tier}'.")
 
     if custom_roof_area_m2 is not None:
-        if custom_roof_area_m2 < 10.0 or custom_roof_area_m2 > 500.0:
-            raise ValueError("Custom roof area must be between 10 m² and 500 m².")
+        if custom_roof_area_m2 < 10.0 or custom_roof_area_m2 > 150.0:
+            raise ValueError(
+                "Custom roof area must be between 10 m² and 150 m² (residential <= 30 kWp scope)."
+            )
         gross_area_m2 = float(custom_roof_area_m2)
         roof_label = f"Custom ({gross_area_m2:.0f} m²)"
     else:
@@ -212,11 +224,9 @@ def _align_pvgis_to_local_year(series: pd.Series, year: int = 2023) -> np.ndarra
         else:
             s.index = s.index.tz_convert("UTC")
 
-        # Floor :10/:30 minute offsets in UTC first (UTC has no DST transitions)
         s.index = s.index.floor("1h")
         s = s[~s.index.duplicated(keep="first")].sort_index()
 
-        # Convert UTC -> Europe/Berlin, then drop tz info for local wall-clock hours
         s_berlin = s.tz_convert("Europe/Berlin")
         local_wall_index = s_berlin.index.tz_localize(None)
         s_local = pd.Series(s_berlin.to_numpy(dtype=float), index=local_wall_index)
@@ -240,7 +250,31 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
     in Europe/Berlin local clock time from EU PVGIS. Caches results on disk.
     Raises RuntimeError if PVGIS cannot be reached or returns invalid data.
     """
-    cache_key = f"berlin_v2_{round(lat, 2)}_{round(lon, 2)}_{roof_type}_{direction}"
+    if roof_type == "flat":
+        orientations = [(12, 90), (12, 270)]   # 12 deg East-West sawtooth
+        dir_key = "ew_flat"
+    elif direction == "south":
+        orientations = [(35, 180)]             # 35 deg South (pvlib: 180 = South)
+        dir_key = direction
+    elif direction == "east_west":
+        orientations = [(35, 90), (35, 270)]   # 35 deg split East & West
+        dir_key = direction
+    elif direction == "east":
+        orientations = [(35, 90)]              # 35 deg East
+        dir_key = direction
+    elif direction == "west":
+        orientations = [(35, 270)]             # 35 deg West
+        dir_key = direction
+    elif direction == "north":
+        orientations = [(35, 0)]               # 35 deg North
+        dir_key = direction
+    else:
+        raise ValueError(
+            f"Invalid roof_type='{roof_type}' or direction='{direction}'. "
+            "Choose 'south', 'east_west', 'east', 'west', or 'north'."
+        )
+
+    cache_key = f"berlin_v2_{round(lat, 2)}_{round(lon, 2)}_{roof_type}_{dir_key}"
     cache_hash = hashlib.md5(cache_key.encode()).hexdigest()[:12]
     cache_file = CACHE_DIR / f"pv_{cache_hash}.npy"
 
@@ -248,17 +282,6 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
         cached = np.load(cache_file)
         if len(cached) == 8760 and np.isfinite(cached).all() and float(cached.sum()) > 100.0:
             return cached
-
-    if roof_type == "flat":
-        orientations = [(12, 90), (12, 270)]   # 12 deg East-West sawtooth
-    elif direction == "south":
-        orientations = [(35, 180)]             # 35 deg South (pvlib: 180 = South)
-    elif direction == "east_west":
-        orientations = [(35, 90), (35, 270)]   # 35 deg split East & West
-    elif direction == "north":
-        orientations = [(35, 0)]               # 35 deg North
-    else:
-        raise ValueError(f"Invalid roof_type='{roof_type}' or direction='{direction}'.")
 
     try:
         hourly_curves = []
@@ -309,7 +332,7 @@ def build_hourly_load(
     e_slp = bdew.ElecSlp(year=year)
     slp_15min = e_slp.get_scaled_profiles({"h0_dyn": float(annual_kwh)})["h0_dyn"]
 
-    hourly_series = slp_15min.resample("1h").sum()
+    hourly_series = slp_15min.resample("1h").mean()
     if len(hourly_series) == 8784:
         feb29 = (hourly_series.index.month == 2) & (hourly_series.index.day == 29)
         hourly_series = hourly_series[~feb29]
@@ -319,15 +342,16 @@ def build_hourly_load(
         raise RuntimeError("Failed to generate BDEW h0_dyn household load profile.")
     load_kw = load_kw * (float(annual_kwh) / float(load_kw.sum()))
 
-    # Shift ~12% of base household load toward daytime hours if home during the day
-    if daytime_home:
-        hour_of_day = np.arange(8760) % 24
-        daytime_mask = np.where((hour_of_day >= 9) & (hour_of_day <= 16), 1.0, 0.0)
-        shift_kwh = 0.12 * annual_kwh
-        shifted = load_kw + daytime_mask * (shift_kwh / daytime_mask.sum())
-        load_kw = shifted * (annual_kwh / shifted.sum())
-
     hour_of_day = np.arange(8760) % 24
+
+    # Shift 12% of base household load from evening/night into daytime (09:00–16:00)
+    if daytime_home:
+        day_mask = (hour_of_day >= 9) & (hour_of_day <= 16)
+        shift_kwh = 0.12 * annual_kwh
+        off_peak_total = float(load_kw[~day_mask].sum())
+        if off_peak_total > shift_kwh:
+            load_kw[~day_mask] *= (off_peak_total - shift_kwh) / off_peak_total
+            load_kw[day_mask] += shift_kwh / day_mask.sum()
 
     # Add EV home charging (+2,800 kWh/yr) in realistic local charging windows
     if has_ev:
@@ -335,7 +359,7 @@ def build_hourly_load(
             ev_mask = np.where((hour_of_day >= 11) & (hour_of_day <= 15), 1.0, 0.0)
         else:
             ev_mask = np.where((hour_of_day >= 17) & (hour_of_day <= 21), 1.0, 0.0)
-        load_kw += ev_mask * (2800.0 / ev_mask.sum())
+        load_kw += ev_mask * (EV_ANNUAL_KWH / ev_mask.sum())
 
     # Add heat pump demand (+3,500 kWh/yr) weighted by German monthly heating demand (Jan..Dec)
     if has_heat_pump:
@@ -347,7 +371,7 @@ def build_hourly_load(
 
         daily_weight = np.where((hour_of_day >= 10) & (hour_of_day <= 16), 1.35, 0.85)
         hp_shape = seasonal_weight * daily_weight
-        load_kw += hp_shape * (3500.0 / hp_shape.sum())
+        load_kw += hp_shape * (HP_ANNUAL_KWH / hp_shape.sum())
 
     return np.nan_to_num(load_kw, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -447,8 +471,10 @@ def evaluate_scenario(
     grid_price_high: float,
     eeg_rate: float,
 ) -> dict:
-    batt_kwh = int(energy["battery_kwh"])
-    batt_low, batt_high = BATTERY_PRICES_EUR[batt_kwh]
+    batt_key = energy["battery_kwh"]
+    if batt_key not in BATTERY_PRICES_EUR:
+        batt_key = int(batt_key)
+    batt_low, batt_high = BATTERY_PRICES_EUR[batt_key]
 
     capex_low = pv_cost_low + batt_low
     capex_high = pv_cost_high + batt_high
@@ -463,7 +489,7 @@ def evaluate_scenario(
     payback_low = round(capex_low / savings_high, 1) if savings_high > 0 else 99.0
     payback_high = round(capex_high / savings_low, 1) if savings_low > 0 else 99.0
 
-    om_20yr = 1500.0 if batt_kwh == 0 else 2000.0
+    om_20yr = 1500.0 if batt_key == 0 else 2000.0
     profit_20yr_low = _safe_round_int((savings_low * 20.0) - capex_high - om_20yr)
     profit_20yr_high = _safe_round_int((savings_high * 20.0) - capex_low - om_20yr)
 
@@ -531,6 +557,8 @@ def run_feasibility_study(
     daytime_home: bool = False,
     has_ev: bool = False,
     has_heat_pump: bool = False,
+    ev_already_on_bill: bool = False,
+    hp_already_on_bill: bool = False,
 ) -> dict:
     # 1. Location & electricity price resolution
     loc = resolve_location(postal_code)
@@ -545,14 +573,20 @@ def run_feasibility_study(
 
     mid_grid_price = (grid_low + grid_high) / 2.0
 
-    # 2. Estimate base annual kWh from monthly bill after subtracting fixed Grundpreis
+    # 2. Estimate base annual kWh (avoid double-counting EV/HP if already included on bill)
     if usage_mode == "bill":
         if monthly_bill_eur is None or monthly_bill_eur <= monthly_grundpreis_eur:
             raise ValueError(
                 f"Monthly bill must exceed the fixed base fee (€{monthly_grundpreis_eur:.2f}/mo)."
             )
         variable_monthly_eur = monthly_bill_eur - monthly_grundpreis_eur
-        base_annual_kwh = (variable_monthly_eur * 12.0) / mid_grid_price
+        billed_annual_kwh = (variable_monthly_eur * 12.0) / mid_grid_price
+        deduct_kwh = 0.0
+        if has_ev and ev_already_on_bill:
+            deduct_kwh += EV_ANNUAL_KWH
+        if has_heat_pump and hp_already_on_bill:
+            deduct_kwh += HP_ANNUAL_KWH
+        base_annual_kwh = max(1000.0, billed_annual_kwh - deduct_kwh)
     else:
         if annual_kwh is None or annual_kwh <= 0:
             raise ValueError("Annual electricity consumption (kWh) must be greater than 0.")
