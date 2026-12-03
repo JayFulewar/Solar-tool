@@ -135,7 +135,7 @@ with st.sidebar:
     has_ev = st.checkbox("Electric Vehicle charged at home (+2,800 kWh/yr)", value=False)
     has_heat_pump = st.checkbox("Heat Pump heating (+3,500 kWh/yr)", value=False)
 
-    run_btn = st.button("Calculate Feasibility", type="primary", use_container_width=True)
+    run_btn = st.button("Calculate Feasibility", type="primary", width="stretch")
 
 
 # ==============================================================================
@@ -177,12 +177,19 @@ if loc["grid_price_source"] == "user_contract":
 else:
     tariff_text = (
         f"2026 {loc['state']} tariff range: "
-        f"**{loc['grid_price_low_eur']*100:.1f}–{loc['grid_price_high_eur']*100:.1f} ct/kWh**"
+        f"**{loc['grid_price_low_eur']*100:.1f} – {loc['grid_price_high_eur']*100:.1f} ct/kWh**"
     )
+
+load_note = (
+    f"Inferred base usage: **{cons['base_annual_kwh']:,} kWh/yr** | "
+    if cons["usage_mode"] == "bill"
+    else ""
+)
 
 st.info(
     f"📍 **{loc['place']}, {loc['state']} ({loc['postal_code']})** | "
-    f"{tariff_text} | EEG feed-in tariff: **{loc['eeg_rate_ct']:.2f} ct/kWh**"
+    f"{tariff_text} | EEG feed-in tariff: **{loc['eeg_rate_ct']:.2f} ct/kWh** | "
+    f"{load_note}Total annual load: **{cons['total_annual_load_kwh']:,} kWh/yr**"
 )
 
 # Top KPI Cards
@@ -226,7 +233,7 @@ for sc in res["scenarios"]:
         }
     )
 
-st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 # Visual Comparison Charts
 chart_col1, chart_col2 = st.columns(2)
@@ -261,17 +268,29 @@ with chart_col2:
 st.subheader("Monthly Energy Balance (Jan–Dec)")
 st.bar_chart(res["monthly_df"])
 
-st.subheader("Average 24-Hour Dispatch: Summer (July) vs. Winter (January)")
+st.subheader("Average 24-Hour Power Flow: PV Generation vs. Household Load (kW)")
 day_col1, day_col2 = st.columns(2)
 with day_col1:
-    st.markdown("**Typical July Day (Avg. Hourly kW / kWh)**")
-    st.line_chart(res["summer_hourly_df"])
+    st.markdown("**Typical July Day (Avg. Hourly kW)**")
+    st.line_chart(res["summer_power_df"])
 with day_col2:
-    st.markdown("**Typical January Day (Avg. Hourly kW / kWh)**")
-    st.line_chart(res["winter_hourly_df"])
+    st.markdown("**Typical January Day (Avg. Hourly kW)**")
+    st.line_chart(res["winter_power_df"])
+
+if rec["recommended_battery_kwh"] > 0:
+    st.subheader(
+        f"Average 24-Hour Stored Battery Charge ({rec['recommended_battery_kwh']} kWh Setup, kWh)"
+    )
+    soc_col1, soc_col2 = st.columns(2)
+    with soc_col1:
+        st.markdown("**Typical July Day (Avg. Stored kWh)**")
+        st.line_chart(res["summer_soc_df"])
+    with soc_col2:
+        st.markdown("**Typical January Day (Avg. Stored kWh)**")
+        st.line_chart(res["winter_soc_df"])
 
 st.caption(
-    "Note: Estimates use 2026 German residential turnkey market bands (0% VAT), EU PVGIS satellite weather data, "
-    "and BDEW h0_dyn standard household load profiles. Final binding prices depend on roof geometry, scaffolding, "
-    "cable routing, and meter cabinet (Zählerschrank) requirements."
+    "Note: Estimates use 2026 German residential turnkey market bands (0% VAT), EU PVGIS satellite weather data "
+    "aligned to Europe/Berlin local time, and BDEW h0_dyn standard household load profiles. Final binding prices "
+    "depend on roof geometry, scaffolding, cable routing, and meter cabinet (Zählerschrank) requirements."
 )
