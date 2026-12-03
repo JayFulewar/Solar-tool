@@ -1,9 +1,59 @@
 import pandas as pd
 import streamlit as st
-from engine import PANEL_TIERS, run_feasibility_configurator
+from engine import PANEL_TIERS, ROOF_PRESETS_M2, run_feasibility_configurator
 
 st.set_page_config(page_title="Solar Check", page_icon="☀️", layout="wide")
 st.title("☀️ Solar & Battery Check for Your Home")
+
+LOAD_PROFILES = {
+    "standard_away": {
+        "label": "Standard (Away during day)",
+        "daytime_home": False,
+        "has_ev": False,
+        "has_heat_pump": False,
+        "default_kwh": 3500.0,
+    },
+    "daytime_home": {
+        "label": "Daytime home presence",
+        "daytime_home": True,
+        "has_ev": False,
+        "has_heat_pump": False,
+        "default_kwh": 3800.0,
+    },
+    "ev_charging": {
+        "label": "EV charging load",
+        "daytime_home": False,
+        "has_ev": True,
+        "has_heat_pump": False,
+        "default_kwh": 6300.0,
+    },
+    "heat_pump": {
+        "label": "Heat pump load",
+        "daytime_home": False,
+        "has_ev": False,
+        "has_heat_pump": True,
+        "default_kwh": 7000.0,
+    },
+    "ev_and_hp": {
+        "label": "EV + Heat pump load",
+        "daytime_home": True,
+        "has_ev": True,
+        "has_heat_pump": True,
+        "default_kwh": 9800.0,
+    },
+}
+
+if "load_profile_key" not in st.session_state:
+    st.session_state["load_profile_key"] = "standard_away"
+if "annual_kwh" not in st.session_state:
+    st.session_state["annual_kwh"] = LOAD_PROFILES["standard_away"]["default_kwh"]
+if "manual_roof_area_m2" not in st.session_state:
+    st.session_state["manual_roof_area_m2"] = ROOF_PRESETS_M2["standard"]
+
+
+def _sync_annual_kwh_from_profile() -> None:
+    selected_key = st.session_state["load_profile_key"]
+    st.session_state["annual_kwh"] = LOAD_PROFILES[selected_key]["default_kwh"]
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -12,26 +62,27 @@ def _cached_success_configurator(
     roof_type: str,
     direction: str,
     roof_preset: str,
-    monthly_bill_eur: float,
+    roof_area_m2: float | None,
+    annual_kwh: float,
     daytime_home: bool,
     has_ev: bool,
     has_heat_pump: bool,
     panel_tier: str,
     battery_kwh: int | None,
-    old_fuse_box: bool,
 ) -> dict:
     res = run_feasibility_configurator(
         postal_code=postal_code,
         roof_type=roof_type,
         direction=direction,
+        roof_area_m2=roof_area_m2,
         roof_preset=roof_preset,
-        monthly_bill_eur=monthly_bill_eur,
+        annual_kwh=annual_kwh,
         daytime_home=daytime_home,
         has_ev=has_ev,
         has_heat_pump=has_heat_pump,
         panel_tier=panel_tier,
         battery_kwh=battery_kwh,
-        old_fuse_box=old_fuse_box,
+        old_fuse_box=False,
     )
     if not res["pvgis_available"]:
         raise RuntimeError("PVGIS unavailable")
@@ -43,13 +94,13 @@ def cached_run_configurator(
     roof_type: str,
     direction: str,
     roof_preset: str,
-    monthly_bill_eur: float,
+    roof_area_m2: float | None,
+    annual_kwh: float,
     daytime_home: bool,
     has_ev: bool,
     has_heat_pump: bool,
     panel_tier: str,
     battery_kwh: int | None,
-    old_fuse_box: bool,
 ) -> dict:
     clean_plz = postal_code.strip()
     try:
@@ -58,32 +109,33 @@ def cached_run_configurator(
             roof_type=roof_type,
             direction=direction,
             roof_preset=roof_preset,
-            monthly_bill_eur=monthly_bill_eur,
+            roof_area_m2=roof_area_m2,
+            annual_kwh=annual_kwh,
             daytime_home=daytime_home,
             has_ev=has_ev,
             has_heat_pump=has_heat_pump,
             panel_tier=panel_tier,
             battery_kwh=battery_kwh,
-            old_fuse_box=old_fuse_box,
         )
     except RuntimeError:
         return run_feasibility_configurator(
             postal_code=clean_plz,
             roof_type=roof_type,
             direction=direction,
+            roof_area_m2=roof_area_m2,
             roof_preset=roof_preset,
-            monthly_bill_eur=monthly_bill_eur,
+            annual_kwh=annual_kwh,
             daytime_home=daytime_home,
             has_ev=has_ev,
             has_heat_pump=has_heat_pump,
             panel_tier=panel_tier,
             battery_kwh=battery_kwh,
-            old_fuse_box=old_fuse_box,
+            old_fuse_box=False,
         )
 
 
 with st.sidebar:
-    st.header("1. Home & Usage")
+    st.header("1. Home & Load Requirement")
     postal_code = st.text_input("Postal code (PLZ)", value="90522", max_chars=10)
 
     roof_type = st.radio(
@@ -102,25 +154,46 @@ with st.sidebar:
     else:
         direction = "east_west"
 
-    roof_preset = st.selectbox(
-        "Roof size",
-        options=["small", "standard", "large"],
-        index=1,
-        format_func=lambda x: {
-            "small": "Small (~35 m²)",
-            "standard": "Standard (~60 m²)",
-            "large": "Large (~90 m²)",
-        }[x],
-    )
+    use_manual_roof_area = st.checkbox("Enter exact roof area manually (m²)", value=False)
+    if use_manual_roof_area:
+        roof_preset = "standard"
+        roof_area_m2: float | None = st.number_input(
+            "Usable roof area (m²)",
+            min_value=5.0,
+            max_value=500.0,
+            key="manual_roof_area_m2",
+            step=1.0,
+        )
+    else:
+        roof_area_m2 = None
+        roof_preset = st.selectbox(
+            "Roof size",
+            options=["small", "standard", "large"],
+            index=1,
+            format_func=lambda x: {
+                "small": "Small (~35 m²)",
+                "standard": "Standard (~60 m²)",
+                "large": "Large (~90 m²)",
+            }[x],
+        )
+        st.session_state["manual_roof_area_m2"] = ROOF_PRESETS_M2[roof_preset]
 
-    monthly_bill_eur = st.number_input(
-        "Monthly electricity bill (€)", min_value=20.0, max_value=800.0, value=135.0, step=5.0
+    load_profile_key = st.selectbox(
+        "Load requirement profile",
+        options=list(LOAD_PROFILES.keys()),
+        key="load_profile_key",
+        on_change=_sync_annual_kwh_from_profile,
+        format_func=lambda k: LOAD_PROFILES[k]["label"],
     )
+    profile_cfg = LOAD_PROFILES[load_profile_key]
 
-    daytime_home = st.checkbox("Someone home during the day", value=False)
-    has_ev = st.checkbox("Electric car (EV) at home", value=False)
-    has_heat_pump = st.checkbox("Heat pump", value=False)
-    old_fuse_box = st.checkbox("Older fuse box (pre-2000)", value=False)
+    annual_kwh = st.number_input(
+        "Annual load requirement (kWh/yr)",
+        min_value=800.0,
+        max_value=30000.0,
+        key="annual_kwh",
+        step=100.0,
+    )
 
 st.subheader("2. Hardware Options")
 col1, col2 = st.columns(2)
@@ -147,21 +220,23 @@ try:
         roof_type=roof_type,
         direction=direction,
         roof_preset=roof_preset,
-        monthly_bill_eur=monthly_bill_eur,
-        daytime_home=daytime_home,
-        has_ev=has_ev,
-        has_heat_pump=has_heat_pump,
+        roof_area_m2=roof_area_m2,
+        annual_kwh=annual_kwh,
+        daytime_home=profile_cfg["daytime_home"],
+        has_ev=profile_cfg["has_ev"],
+        has_heat_pump=profile_cfg["has_heat_pump"],
         panel_tier=panel_tier,
         battery_kwh=battery_input,
-        old_fuse_box=old_fuse_box,
     )
+
+    active_area_m2 = roof_area_m2 if roof_area_m2 is not None else ROOF_PRESETS_M2[roof_preset]
 
     st.divider()
     st.subheader(f"Results — {res['location']}")
     st.caption(
         f"Data source: {res['yield_source']} | State grid tariff band: "
         f"{res['state_grid_price_ct_kwh'][0]}–{res['state_grid_price_ct_kwh'][1]} ct/kWh | "
-        f"Modeled load: ~{res['inferred_annual_load_kwh']:,} kWh/yr"
+        f"Roof area: {active_area_m2:.0f} m² | Load requirement: {res['inferred_annual_load_kwh']:,} kWh/yr"
     )
 
     if not res["pvgis_available"]:
@@ -252,7 +327,6 @@ try:
 - **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
 - **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve (conservative bound)
 - **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
-- **Inferred annual load floor:** {assump['min_inferred_annual_kwh']:.0f} kWh/yr when estimating from monthly electricity bill
 - **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp
             """
         )
