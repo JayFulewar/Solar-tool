@@ -281,7 +281,7 @@ def build_hourly_load(
     has_ev: bool = False,
     has_heat_pump: bool = False,
 ) -> np.ndarray:
-    """Builds an 8,760-hour residential load curve using BDEW H0 day-type & seasonal factors."""
+    """Builds an 8,760-hour BDEW H0-style load profile normalized to annual_kwh."""
     hours = np.arange(8760)
     day_of_year = hours // 24
     hour_of_day = hours % 24
@@ -304,13 +304,14 @@ def build_hourly_load(
         0.0,
     )
 
-    base_shape = np.maximum(0.10, day_type_weight * season_weight + midday_shift)
-    load_kw = base_shape * (annual_kwh / base_shape.sum())
+    shape = np.maximum(0.10, day_type_weight * season_weight + midday_shift)
+    base_unit = shape / shape.sum()
 
     if has_ev:
         peak_hr = 14.5 if daytime_home else 18.5
         ev_window = np.exp(-0.5 * ((hour_of_day - peak_hr) / 2.2) ** 2)
-        load_kw += ev_window * (2800.0 / ev_window.sum())
+        ev_unit = ev_window / ev_window.sum()
+        shape = shape + (2800.0 / 3500.0) * ev_unit * shape.sum()
 
     if has_heat_pump:
         winter_weight = np.where(
@@ -320,9 +321,11 @@ def build_hourly_load(
         )
         hp_daily = 0.75 + 0.25 * np.exp(-0.5 * ((hour_of_day - 14.0) / 4.0) ** 2)
         hp_shape = winter_weight * hp_daily
-        load_kw += hp_shape * (3500.0 / hp_shape.sum())
+        hp_unit = hp_shape / hp_shape.sum()
+        shape = shape + hp_unit * shape.sum()
 
-    return load_kw
+    _ = base_unit
+    return shape * (float(annual_kwh) / shape.sum())
 
 
 # ==============================================================================
