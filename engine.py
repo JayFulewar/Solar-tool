@@ -1,4 +1,3 @@
-
 import hashlib
 from pathlib import Path
 import numpy as np
@@ -200,7 +199,6 @@ def resolve_annual_kwh(
     if annual_kwh is not None:
         return float(annual_kwh)
     if monthly_bill_eur is not None:
-        # ~EUR 12/mo fixed meter fee subtracted, divided by state midpoint tariff
         return max(1200.0, ((float(monthly_bill_eur) - 12.0) * 12.0) / max(grid_mid_eur, 0.20))
     people_map = {1: 1800.0, 2: 2700.0, 3: 3500.0, 4: 3800.0, 5: 4500.0}
     return people_map.get(min(max(int(household_people), 1), 5), 3800.0)
@@ -228,7 +226,8 @@ def build_hourly_load(
     load_kw = base_shape * (annual_kwh / base_shape.sum())
 
     if has_ev:
-        ev_window = np.exp(-0.5 * ((hour_of_day - 17.5) / 2.2) ** 2)
+        ev_peak_hour = 12.5 if daytime_home else 17.5
+        ev_window = np.exp(-0.5 * ((hour_of_day - ev_peak_hour) / 2.2) ** 2)
         load_kw += ev_window * (2800.0 / ev_window.sum())
 
     if has_heat_pump:
@@ -330,178 +329,4 @@ def _evaluate_battery_option(
         "turnkey_cost_eur": (int(round(cost_low, -2)), int(round(cost_high, -2))),
         "annual_savings_eur": (int(round(savings_low)), int(round(savings_high))),
         "payback_years": (round(payback_fast, 1), round(payback_slow, 1)),
-        "profit_20yr_eur": (int(round(profit_20yr_low, -2)), int(round(profit_20yr_high, -2))),
-        "_raw_cost_mid": ((cost_low + cost_high) / 2.0),
-        "_raw_savings_mid": ((savings_low + savings_high) / 2.0),
-    }
-
-
-def recommend_battery_size(
-    candidates: list[dict],
-    exact_kwp: float,
-    daytime_home: bool,
-    has_ev: bool,
-    has_heat_pump: bool,
-) -> tuple[int, str]:
-    """
-    Decides whether a battery makes sense and which size (0, 5, 10, 15 kWh) is recommended
-    based on marginal battery payback and household load profile.
-    """
-    base = next(c for c in candidates if c["battery_kwh"] == 0)
-
-    if exact_kwp < 3.5:
-        return 0, "Recommended: No Battery (0 kWh) — system size is small, so skipping storage keeps upfront cost low and payback fastest."
-
-    best_kwh = 0
-    best_reason = "Recommended: No Battery (0 kWh) — solar-only gives the fastest payback for your usage pattern."
-
-    for cand in candidates:
-        b_kwh = cand["battery_kwh"]
-        if b_kwh == 0:
-            continue
-
-        extra_cost = cand["_raw_cost_mid"] - base["_raw_cost_mid"]
-        extra_annual_savings = cand["_raw_savings_mid"] - base["_raw_savings_mid"]
-        if extra_annual_savings <= 10.0:
-            continue
-
-        marginal_payback = extra_cost / extra_annual_savings
-        max_allowed_payback = 10.0 if (has_heat_pump or daytime_home) else 11.5
-        if marginal_payback <= max_allowed_payback:
-            best_kwh = b_kwh
-            if has_ev and b_kwh >= 10:
-                best_reason = (
-                    f"Recommended: {b_kwh} kWh Battery — helps shift solar power for evening household use and EV charging "
-                    f"(~{cand['self_sufficiency_pct']}% self-sufficiency)."
-                )
-            elif has_heat_pump:
-                best_reason = (
-                    f"Recommended: {b_kwh} kWh Battery — captures spring/autumn/summer surplus while keeping battery cost proportional "
-                    f"(~{cand['self_sufficiency_pct']}% self-sufficiency)."
-                )
-            else:
-                best_reason = (
-                    f"Recommended: {b_kwh} kWh Battery — lifts self-sufficiency from {base['self_sufficiency_pct']}% "
-                    f"to ~{cand['self_sufficiency_pct']}% with a reasonable standalone storage payback (~{marginal_payback:.1f} yrs)."
-                )
-
-    return best_kwh, best_reason
-
-
-# ==============================================================================
-# 6. FULL CONFIGURATOR ENTRY POINT
-# ==============================================================================
-
-def run_feasibility_configurator(
-    postal_code: str,
-    country: str = "DE",
-    roof_type: str = "slanted",        # "slanted" or "flat"
-    direction: str = "south",          # "south", "east_west", "north"
-    roof_area_m2: float | None = None,
-    roof_preset: str = "standard",     # "small", "standard", "large"
-    annual_kwh: float | None = None,
-    monthly_bill_eur: float | None = None,
-    household_people: int = 3,
-    daytime_home: bool = False,
-    has_ev: bool = False,
-    has_heat_pump: bool = False,
-    panel_tier: str = "all_black",     # "standard", "all_black", "premium"
-    battery_kwh: int | None = None,    # None = use recommended size; or 0, 5, 10, 15
-    old_fuse_box: bool = False,
-) -> dict:
-    loc = resolve_location(postal_code, country)
-    grid_low, grid_high = get_state_grid_band(loc["state"])
-    grid_mid = (grid_low + grid_high) / 2.0
-
-    unit_pv = fetch_unit_pv_profile(loc["lat"], loc["lon"], roof_type, direction)
-
-    # 1. Single exact panel count and system size (kWp)
-    area_m2 = float(roof_area_m2) if roof_area_m2 is not None else ROOF_PRESETS_M2[roof_preset]
-    pack_factor = 0.82 if roof_type == "flat" else 0.75
-    tier = PANEL_TIERS[panel_tier]
-
-    panel_count = max(1, int((area_m2 * pack_factor) // tier["panel_area_m2"]))
-    exact_kwp = round((panel_count * tier["panel_wp"]) / 1000.0, 2)
-
-    # 2. Single 8,760-hour energy simulation per battery size
-    total_annual_kwh = resolve_annual_kwh(annual_kwh, monthly_bill_eur, household_people, grid_mid)
-    pv_kw = unit_pv * exact_kwp
-    load_kw = build_hourly_load(total_annual_kwh, daytime_home, has_ev, has_heat_pump)
-
-    flat_surcharge_low, flat_surcharge_high = (1.15, 1.25) if roof_type == "flat" else (1.0, 1.0)
-    fuse_box_low, fuse_box_high = (1500.0, 3200.0) if old_fuse_box else (0.0, 0.0)
-
-    candidates = [
-        _evaluate_battery_option(
-            pv_kw=pv_kw,
-            load_kw=load_kw,
-            exact_kwp=exact_kwp,
-            battery_kwh=b_size,
-            grid_low=grid_low,
-            grid_high=grid_high,
-            flat_surcharge_low=flat_surcharge_low,
-            flat_surcharge_high=flat_surcharge_high,
-            fuse_box_low=fuse_box_low,
-            fuse_box_high=fuse_box_high,
-            cost_per_kwp_band=tier["cost_per_kwp"],
-        )
-        for b_size in (0, 5, 10, 15)
-    ]
-
-    recommended_kwh, recommendation_reason = recommend_battery_size(
-        candidates=candidates,
-        exact_kwp=exact_kwp,
-        daytime_home=daytime_home,
-        has_ev=has_ev,
-        has_heat_pump=has_heat_pump,
-    )
-
-    selected_kwh = recommended_kwh if battery_kwh is None else int(battery_kwh)
-    selected = next((c for c in candidates if c["battery_kwh"] == selected_kwh), candidates[0])
-
-    clean_options = {
-        c["battery_kwh"]: {k: v for k, v in c.items() if not k.startswith("_")}
-        for c in candidates
-    }
-
-    return {
-        "location": f"{loc['place']}, {loc['state']} ({loc['postal_code']})",
-        "state_grid_price_ct_kwh": (round(grid_low * 100, 1), round(grid_high * 100, 1)),
-        "panel_tier": tier["name"],
-        "panel_count": panel_count,
-        "system_size_kwp": exact_kwp,
-        "recommended_battery_kwh": recommended_kwh,
-        "recommendation_reason": recommendation_reason,
-        "selected_battery_kwh": selected_kwh,
-        "annual_yield_kwh": selected["annual_yield_kwh"],
-        "self_sufficiency_pct": selected["self_sufficiency_pct"],
-        "turnkey_cost_eur": selected["turnkey_cost_eur"],
-        "annual_savings_eur": selected["annual_savings_eur"],
-        "payback_years": selected["payback_years"],
-        "profit_20yr_eur": selected["profit_20yr_eur"],
-        "all_battery_options": clean_options,
-    }
-
-
-if __name__ == "__main__":
-    res = run_feasibility_configurator(
-        postal_code="90522",
-        roof_type="slanted",
-        direction="south",
-        roof_area_m2=60.0,
-        monthly_bill_eur=135.0,
-        panel_tier="all_black",
-        battery_kwh=None,
-    )
-
-    print(f"\nLocation:          {res['location']} (Grid tariff: {res['state_grid_price_ct_kwh'][0]}–{res['state_grid_price_ct_kwh'][1]} ct/kWh)")
-    print(f"Panel Option:      {res['panel_tier']}")
-    print(f"System Size:       {res['panel_count']} Panels ({res['system_size_kwp']} kWp)")
-    print(f"{res['recommendation_reason']}")
-    print(f"Selected Battery:  {res['selected_battery_kwh']} kWh")
-    print(f"Yearly Solar:      {res['annual_yield_kwh']:,} kWh/yr")
-    print(f"Self-Sufficiency:  {res['self_sufficiency_pct']}%")
-    print(f"Turnkey Cost:      €{res['turnkey_cost_eur'][0]:,} – €{res['turnkey_cost_eur'][1]:,}")
-    print(f"Annual Savings:    €{res['annual_savings_eur'][0]:,} – €{res['annual_savings_eur'][1]:,}/yr")
-    print(f"Payback Period:    {res['payback_years'][0]} – {res['payback_years'][1]} years")
-    print(f"20-Year Profit:    €{res['profit_20yr_eur'][0]:,} – €{res['profit_20yr_eur'][1]:,}")
+        "profit_20yr_eur": (int(round(profit_20yr_low
