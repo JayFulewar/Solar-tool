@@ -281,7 +281,7 @@ def build_hourly_load(
     has_ev: bool = False,
     has_heat_pump: bool = False,
 ) -> np.ndarray:
-    """Builds an 8,760-hour BDEW H0-style load profile normalized to annual_kwh."""
+    """Builds an 8,760-hour BDEW H0-style load profile scaled to annual_kwh."""
     hours = np.arange(8760)
     day_of_year = hours // 24
     hour_of_day = hours % 24
@@ -305,7 +305,6 @@ def build_hourly_load(
     )
 
     shape = np.maximum(0.10, day_type_weight * season_weight + midday_shift)
-    base_unit = shape / shape.sum()
 
     if has_ev:
         peak_hr = 14.5 if daytime_home else 18.5
@@ -324,7 +323,6 @@ def build_hourly_load(
         hp_unit = hp_shape / hp_shape.sum()
         shape = shape + hp_unit * shape.sum()
 
-    _ = base_unit
     return shape * (float(annual_kwh) / shape.sum())
 
 
@@ -341,6 +339,7 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
     soc = usable_cap * 0.30
     direct_self_use = 0.0
     batt_discharge_total = 0.0
+    batt_loss_total = 0.0
     grid_export = 0.0
 
     hourly_self_used = np.zeros_like(pv_kw, dtype=float)
@@ -358,7 +357,9 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
 
         if surplus > 0.0 and usable_cap > 0.0 and max_power > 0.0:
             charge_in = min(surplus, max_power, max(0.0, (usable_cap - soc) / eta_c))
-            soc += charge_in * eta_c
+            stored_delta = charge_in * eta_c
+            soc += stored_delta
+            batt_loss_total += charge_in - stored_delta
             exported_this_hr = surplus - charge_in
         else:
             exported_this_hr = surplus
@@ -366,8 +367,11 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
         grid_export += exported_this_hr
 
         if deficit > 0.0 and usable_cap > 0.0 and max_power > 0.0:
-            discharge_out = min(deficit, max_power, max(0.0, soc * eta_d))
-            soc -= discharge_out / eta_d
+            max_deliverable = soc * eta_d
+            discharge_out = min(deficit, max_power, max(0.0, max_deliverable))
+            soc_delta = discharge_out / eta_d
+            soc -= soc_delta
+            batt_loss_total += max(0.0, soc_delta - discharge_out)
             discharged_this_hr = discharge_out
             batt_discharge_total += discharge_out
             imported_this_hr = max(0.0, deficit - discharge_out)
@@ -389,6 +393,7 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
         "self_used_kwh": float(served_self_use),
         "exported_kwh": float(grid_export),
         "imported_kwh": float(hourly_grid_import.sum()),
+        "battery_loss_kwh": float(batt_loss_total),
         "self_sufficiency_pct": (served_self_use / max(total_load, 1e-6)) * 100.0,
         "hourly_self_used_kw": hourly_self_used,
         "hourly_export_kw": hourly_export,
