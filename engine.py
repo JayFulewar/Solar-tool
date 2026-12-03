@@ -95,6 +95,32 @@ DEFAULT_GRID_PRICE_BAND_EUR = (0.334, 0.413)
 EEG_RATE_UP_TO_10KWP = 0.0770  # 7.70 ct/kWh
 EEG_RATE_10_TO_40KWP = 0.0666  # 6.66 ct/kWh pro-rata above 10 kWp
 
+# BDEW H0-style hourly weights (24 hours per day, normalized within each day type)
+BDEW_H0_HOURLY_WEIGHTS = {
+    "workday": np.array([
+        0.52, 0.44, 0.40, 0.39, 0.42, 0.56, 0.88, 1.18,
+        1.08, 0.96, 0.92, 0.98, 1.12, 1.04, 0.98, 1.02,
+        1.14, 1.34, 1.56, 1.62, 1.48, 1.22, 0.92, 0.68,
+    ], dtype=float),
+    "saturday": np.array([
+        0.56, 0.47, 0.42, 0.40, 0.41, 0.48, 0.64, 0.86,
+        1.12, 1.28, 1.34, 1.32, 1.28, 1.20, 1.14, 1.12,
+        1.18, 1.30, 1.44, 1.48, 1.36, 1.16, 0.92, 0.70,
+    ], dtype=float),
+    "sunday": np.array([
+        0.58, 0.48, 0.43, 0.40, 0.41, 0.46, 0.58, 0.78,
+        1.04, 1.24, 1.36, 1.38, 1.32, 1.22, 1.14, 1.12,
+        1.18, 1.32, 1.46, 1.50, 1.38, 1.16, 0.90, 0.68,
+    ], dtype=float),
+}
+
+# BDEW seasonal scaling factors (winter: Nov 1 - Mar 20, summer: May 15 - Sep 14, transition: rest)
+BDEW_SEASON_FACTORS = {
+    "winter": 1.22,
+    "transition": 1.00,
+    "summer": 0.78,
+}
+
 _NOMINATIM_CACHE: dict[str, pgeocode.Nominatim] = {}
 
 
@@ -220,7 +246,7 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
 
 
 # ==============================================================================
-# 4. 8,760-HOUR RESIDENTIAL LOAD PROFILE
+# 4. 8,760-HOUR BDEW H0-STYLE RESIDENTIAL LOAD PROFILE
 # ==============================================================================
 
 def resolve_annual_kwh(
@@ -238,34 +264,64 @@ def resolve_annual_kwh(
     return people_map.get(min(max(int(household_people), 1), 5), 3800.0)
 
 
+def _bdew_season_for_day_of_year(day_of_year: np.ndarray) -> np.ndarray:
+    """Maps non-leap day_of_year (0..364) to BDEW seasonal factors."""
+    # Winter: Nov 1 (day 304) to Mar 20 (day 78)
+    # Summer: May 15 (day 134) to Sep 14 (day 256)
+    is_winter = (day_of_year >= 304) | (day_of_year <= 78)
+    is_summer = (day_of_year >= 134) & (day_of_year <= 256)
+    return np.where(
+        is_winter,
+        BDEW_SEASON_FACTORS["winter"],
+        np.where(is_summer, BDEW_SEASON_FACTORS["summer"], BDEW_SEASON_FACTORS["transition"]),
+    )
+
+
 def build_hourly_load(
     annual_kwh: float,
     daytime_home: bool = False,
     has_ev: bool = False,
     has_heat_pump: bool = False,
 ) -> np.ndarray:
+    """Builds an 8,760-hour residential load curve using BDEW H0 day-type & seasonal factors."""
     hours = np.arange(8760)
     day_of_year = hours // 24
     hour_of_day = hours % 24
-    day_of_week = (hours // 24) % 7
+    # 2023-01-01 was a Sunday (weekday index 6 if Mon=0..Sun=6)
+    day_of_week = (6 + (hours // 24)) % 7
 
-    seasonal = 1.0 + 0.18 * np.cos(2 * np.pi * (day_of_year - 15) / 365.0)
-    morning_peak = np.exp(-0.5 * ((hour_of_day - 8.0) / 1.8) ** 2)
-    evening_peak = np.exp(-0.5 * ((hour_of_day - 19.5) / 2.3) ** 2)
-    midday_boost = 0.45 if daytime_home else 0.12
-    weekend_boost = np.where(day_of_week >= 5, 0.15, 0.0)
+    workday_hr = BDEW_H0_HOURLY_WEIGHTS["workday"][hour_of_day]
+    saturday_hr = BDEW_H0_HOURLY_WEIGHTS["saturday"][hour_of_day]
+    sunday_hr = BDEW_H0_HOURLY_WEIGHTS["sunday"][hour_of_day]
 
-    base_shape = (0.28 + 0.55 * morning_peak + 0.95 * evening_peak + midday_boost + weekend_boost) * seasonal
+    day_type_weight = np.where(
+        day_of_week == 6,
+        sunday_hr,
+        np.where(day_of_week == 5, saturday_hr, workday_hr),
+    )
+
+    season_weight = _bdew_season_for_day_of_year(day_of_year)
+    midday_shift = np.where(
+        (hour_of_day >= 9) & (hour_of_day <= 16),
+        0.18 if daytime_home else -0.05,
+        0.0,
+    )
+
+    base_shape = np.maximum(0.10, day_type_weight * season_weight + midday_shift)
     load_kw = base_shape * (annual_kwh / base_shape.sum())
 
     if has_ev:
-        peak_hr = 15.5 if daytime_home else 18.0
-        ev_window = np.exp(-0.5 * ((hour_of_day - peak_hr) / 2.3) ** 2)
+        peak_hr = 14.5 if daytime_home else 18.5
+        ev_window = np.exp(-0.5 * ((hour_of_day - peak_hr) / 2.2) ** 2)
         load_kw += ev_window * (2800.0 / ev_window.sum())
 
     if has_heat_pump:
-        winter_weight = np.maximum(0.0, np.cos(2 * np.pi * (day_of_year - 15) / 365.0)) ** 1.5
-        hp_daily = 0.7 + 0.3 * np.exp(-0.5 * ((hour_of_day - 14.0) / 4.0) ** 2)
+        winter_weight = np.where(
+            season_weight > 1.05,
+            1.35,
+            np.where(season_weight < 0.90, 0.20, 0.75),
+        )
+        hp_daily = 0.75 + 0.25 * np.exp(-0.5 * ((hour_of_day - 14.0) / 4.0) ** 2)
         hp_shape = winter_weight * hp_daily
         load_kw += hp_shape * (3500.0 / hp_shape.sum())
 
