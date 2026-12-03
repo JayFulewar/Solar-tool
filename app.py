@@ -7,7 +7,6 @@ st.set_page_config(page_title="Solar Check", page_icon="☀️", layout="wide")
 st.title("☀️ Solar & Battery Check for Your Home")
 
 MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-SEASON_ORDER = ["Winter", "Transition", "Summer"]
 
 LOAD_PROFILES = {
     "standard_away": {
@@ -70,52 +69,18 @@ def _ordered_monthly_df(monthly_df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _render_grouped_bar(
-    df: pd.DataFrame,
-    index_col: str,
-    columns: list[str],
-    y_title: str = "Energy (kWh)",
-    height: int = 300,
-) -> None:
+def _render_grouped_month_bar(df: pd.DataFrame, columns: list[str], height: int = 300) -> None:
     plot_df = df[columns].reset_index()
-    melted = plot_df.melt(id_vars=index_col, var_name="Series", value_name="Value")
+    melted = plot_df.melt(id_vars="Month", var_name="Series", value_name="kWh")
     chart = (
         alt.Chart(melted)
         .mark_bar()
         .encode(
-            x=alt.X(f"{index_col}:N", sort=None, title=index_col),
-            y=alt.Y("Value:Q", title=y_title),
+            x=alt.X("Month:N", sort=None, title="Month"),
+            y=alt.Y("kWh:Q", title="Energy (kWh)"),
             color=alt.Color("Series:N", title=""),
             xOffset="Series:N",
-            tooltip=[index_col, "Series", alt.Tooltip("Value:Q", format=",.1f")],
-        )
-        .properties(height=height)
-    )
-    st.altair_chart(chart, width="stretch")
-
-
-def _render_battery_tradeoff_chart(options: dict, recommended_kwh: int, height: int = 300) -> None:
-    rows = []
-    for b_kwh, opt in sorted(options.items()):
-        label = f"{b_kwh} kWh ★" if b_kwh == recommended_kwh else f"{b_kwh} kWh"
-        rows.append(
-            {
-                "Battery": label,
-                "Self-Sufficiency (%)": float(opt["self_sufficiency_pct"]),
-                "20-Yr Profit Midpoint (€)": round(sum(opt["profit_20yr_eur"]) / 2.0),
-            }
-        )
-    tradeoff_df = pd.DataFrame(rows)
-    melted = tradeoff_df.melt(id_vars="Battery", var_name="Metric", value_name="Amount")
-    chart = (
-        alt.Chart(melted)
-        .mark_bar()
-        .encode(
-            x=alt.X("Battery:N", sort=None, title="Battery Option"),
-            y=alt.Y("Amount:Q", title="Value (% or €)"),
-            color=alt.Color("Metric:N", title=""),
-            xOffset="Metric:N",
-            tooltip=["Battery", "Metric", alt.Tooltip("Amount:Q", format=",.1f")],
+            tooltip=["Month", "Series", alt.Tooltip("kWh:Q", format=",.1f")],
         )
         .properties(height=height)
     )
@@ -369,8 +334,6 @@ try:
 
     active_area_m2 = roof_area_m2 if roof_area_m2 is not None else ROOF_PRESETS_M2[roof_preset]
     monthly_df = _ordered_monthly_df(res["monthly_summary"])
-    seasonal_df = res["seasonal_summary"].reindex([s for s in SEASON_ORDER if s in res["seasonal_summary"].index])
-    seasonal_df.index.name = "Season"
 
     st.divider()
     st.subheader(f"Results — {res['location']}")
@@ -419,11 +382,9 @@ try:
 
         with g1:
             st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
-            _render_grouped_bar(
+            _render_grouped_month_bar(
                 monthly_df,
-                index_col="Month",
-                columns=["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"],
-                y_title="Energy (kWh)",
+                ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"],
                 height=300,
             )
 
@@ -433,31 +394,6 @@ try:
                 res["all_battery_options"], res["recommended_battery_kwh"]
             )
             st.dataframe(styled_batt, width="stretch", hide_index=True, height=210)
-
-        st.divider()
-        s1, s2 = st.columns(2)
-
-        with s1:
-            st.markdown("**Seasonal Energy & Battery Contribution (kWh)**")
-            _render_grouped_bar(
-                seasonal_df,
-                index_col="Season",
-                columns=[
-                    "PV Yield (kWh)",
-                    "Direct Self-Use (kWh)",
-                    "Battery Self-Use (kWh)",
-                    "Grid Export (kWh)",
-                    "Grid Import (kWh)",
-                ],
-                y_title="Energy (kWh)",
-                height=300,
-            )
-
-        with s2:
-            st.markdown("**Battery Sizing Trade-Off: Self-Sufficiency vs. 20-Yr Profit**")
-            _render_battery_tradeoff_chart(
-                res["all_battery_options"], res["recommended_battery_kwh"], height=300
-            )
 
         st.divider()
         st.markdown("**20-Year Cumulative Net Cash Flow (Midpoint Estimate)**")
@@ -476,11 +412,9 @@ try:
         )
         monthly_grid_df.index.name = "Month"
         st.markdown("**Monthly Self-Use vs. Grid Export & Grid Import (kWh)**")
-        _render_grouped_bar(
+        _render_grouped_month_bar(
             monthly_grid_df,
-            index_col="Month",
-            columns=["Self-Used Solar (kWh)", "Grid Export (kWh)", "Est. Grid Import (kWh)"],
-            y_title="Energy (kWh)",
+            ["Self-Used Solar (kWh)", "Grid Export (kWh)", "Est. Grid Import (kWh)"],
             height=300,
         )
 
@@ -488,7 +422,7 @@ try:
         assump = res["assumptions"]
         st.markdown(
             f"""
-- **Load profile:** BDEW H0-style seasonal (`Winter` / `Transition` / `Summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights normalized to your annual kWh, plus optional EV and heat-pump loads
+- **Load profile:** BDEW H0-style seasonal (`winter` / `transition` / `summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights normalized to your annual kWh, plus optional EV and heat-pump loads
 - **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
 - **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
 - **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve (conservative bound)
@@ -499,4 +433,3 @@ try:
 
 except Exception as exc:
     st.error(f"Error: {exc}")
-    
