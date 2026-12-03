@@ -56,6 +56,61 @@ def _sync_annual_kwh_from_profile() -> None:
     st.session_state["annual_kwh"] = LOAD_PROFILES[selected_key]["default_kwh"]
 
 
+def _build_cumulative_cashflow_df(res: dict) -> pd.DataFrame:
+    years = int(res["assumptions"]["analysis_years"])
+    deg = float(res["assumptions"]["pv_annual_degradation"])
+    batt_reserve = res["selected_battery_kwh"] * float(res["assumptions"]["battery_reserve_eur_per_kwh"])
+
+    capex_mid = sum(res["turnkey_cost_eur"]) / 2.0
+    ann_sav_mid = sum(res["annual_savings_eur"]) / 2.0
+
+    pv_only_opt = res["all_battery_options"].get(0, res)
+    pv_only_capex_mid = sum(pv_only_opt["turnkey_cost_eur"]) / 2.0
+    pv_only_sav_mid = sum(pv_only_opt["annual_savings_eur"]) / 2.0
+
+    rows = []
+    cum_selected = -capex_mid
+    cum_pv_only = -pv_only_capex_mid
+
+    for yr in range(0, years + 1):
+        if yr > 0:
+            deg_mult = (1.0 - deg) ** (yr - 1)
+            cum_selected += ann_sav_mid * deg_mult
+            cum_pv_only += pv_only_sav_mid * deg_mult
+            if yr == years // 2:
+                cum_selected -= batt_reserve
+
+        rows.append(
+            {
+                "Year": yr,
+                "Selected Config (€)": round(cum_selected),
+                "PV Only (0 kWh) (€)": round(cum_pv_only),
+            }
+        )
+
+    return pd.DataFrame(rows).set_index("Year")
+
+
+def _style_battery_table(df: pd.DataFrame, recommended_kwh: int):
+    target_label = f"{recommended_kwh} kWh"
+
+    def _highlight_row(row: pd.Series) -> list[str]:
+        if row.name == target_label:
+            return [
+                "background-color: rgba(46, 160, 67, 0.22); font-weight: 600;"
+                for _ in row
+            ]
+        return ["" for _ in row]
+
+    return df.style.apply(_highlight_row, axis=1).format(
+        {
+            "Self-Sufficiency (%)": "{:.0f}%",
+            "Payback Midpoint (yrs)": "{:.1f}",
+            "20-Yr Profit Midpoint (€)": "€{:,.0f}",
+        }
+    )
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def _cached_success_configurator(
     postal_code: str,
@@ -122,7 +177,6 @@ def cached_run_configurator(
             postal_code=clean_plz,
             roof_type=roof_type,
             direction=direction,
-            roof_area_m2=roof_area_m2,
             roof_preset=roof_preset,
             annual_kwh=annual_kwh,
             daytime_home=daytime_home,
@@ -284,40 +338,37 @@ try:
             st.bar_chart(monthly_chart_df, height=300)
 
         with g2:
-            st.markdown("**Battery Sizing Comparison (Midpoint Estimates)**")
+            st.markdown(f"**Battery Sizing Comparison (Recommended: {res['recommended_battery_kwh']} kWh)**")
             batt_rows = []
             for b_kwh, opt in res["all_battery_options"].items():
                 batt_rows.append(
                     {
-                        "Battery (kWh)": f"{b_kwh} kWh",
-                        "Self-Sufficiency (%)": opt["self_sufficiency_pct"],
+                        "Battery": f"{b_kwh} kWh",
+                        "Self-Sufficiency (%)": float(opt["self_sufficiency_pct"]),
                         "Payback Midpoint (yrs)": round(sum(opt["payback_years"]) / 2.0, 1),
                         "20-Yr Profit Midpoint (€)": round(sum(opt["profit_20yr_eur"]) / 2.0),
                     }
                 )
-            batt_df = pd.DataFrame(batt_rows).set_index("Battery (kWh)")
-            st.bar_chart(batt_df[["Self-Sufficiency (%)", "Payback Midpoint (yrs)"]], height=300)
-            st.dataframe(batt_df, use_container_width=True)
+            batt_df = pd.DataFrame(batt_rows).set_index("Battery")
+            styled_batt = _style_battery_table(batt_df, res["recommended_battery_kwh"])
+            st.dataframe(styled_batt, use_container_width=True, height=220)
 
-        st.markdown("**Representative 7-Day Hourly Profile**")
-        season_choice = st.radio(
-            "Select sample week",
-            options=["Summer Week (Mid-June)", "Winter Week (Mid-January)"],
-            horizontal=True,
-        )
-        start_hr = 3960 if season_choice.startswith("Summer") else 336
-        end_hr = start_hr + 168
-        timestamps = pd.date_range("2023-01-01", periods=8760, freq="h")[start_hr:end_hr]
+        st.divider()
+        st.markdown("**20-Year Cumulative Net Cash Flow (Midpoint Estimate)**")
+        cashflow_df = _build_cumulative_cashflow_df(res)
+        st.line_chart(cashflow_df, height=300)
 
-        hourly_df = pd.DataFrame(
+        monthly_df = res["monthly_summary"]
+        monthly_grid_df = pd.DataFrame(
             {
-                "PV Output (kW)": res["hourly_pv_kw"][start_hr:end_hr],
-                "Household Load (kW)": res["hourly_load_kw"][start_hr:end_hr],
-                "Battery Stored (kWh)": res["hourly_soc_kwh"][start_hr:end_hr],
+                "Self-Used Solar (kWh)": monthly_df["Self-Used Solar (kWh)"],
+                "Grid Export (kWh)": monthly_df["Grid Export (kWh)"],
+                "Est. Grid Import (kWh)": (monthly_df["Household Load (kWh)"] - monthly_df["Self-Used Solar (kWh)"]).clip(lower=0.0),
             },
-            index=timestamps,
+            index=monthly_df.index,
         )
-        st.line_chart(hourly_df, height=300)
+        st.markdown("**Monthly Self-Use vs. Grid Export & Grid Import (kWh)**")
+        st.bar_chart(monthly_grid_df, height=300)
 
     with st.expander("Key Engineering & Economic Assumptions"):
         assump = res["assumptions"]
@@ -326,10 +377,4 @@ try:
 - **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
 - **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
 - **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve (conservative bound)
-- **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
-- **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp
-            """
-        )
-
-except Exception as exc:
-    st.error(f"Error: {exc}")
+- **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct
