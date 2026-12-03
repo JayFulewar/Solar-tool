@@ -262,22 +262,16 @@ def resolve_annual_kwh(
     return people_map.get(min(max(int(household_people), 1), 5), 3800.0)
 
 
-def _bdew_season_labels_for_day_of_year(day_of_year: np.ndarray) -> np.ndarray:
-    """Maps non-leap day_of_year (0..364) to BDEW season names."""
+def _bdew_season_for_day_of_year(day_of_year: np.ndarray) -> np.ndarray:
+    """Maps non-leap day_of_year (0..364) to BDEW seasonal factors."""
     # Winter: Nov 1 (day 304) to Mar 20 (day 78)
     # Summer: May 15 (day 134) to Sep 14 (day 256)
     is_winter = (day_of_year >= 304) | (day_of_year <= 78)
     is_summer = (day_of_year >= 134) & (day_of_year <= 256)
-    return np.where(is_winter, "Winter", np.where(is_summer, "Summer", "Transition"))
-
-
-def _bdew_season_for_day_of_year(day_of_year: np.ndarray) -> np.ndarray:
-    """Maps non-leap day_of_year (0..364) to BDEW seasonal factors."""
-    labels = _bdew_season_labels_for_day_of_year(day_of_year)
     return np.where(
-        labels == "Winter",
+        is_winter,
         BDEW_SEASON_FACTORS["winter"],
-        np.where(labels == "Summer", BDEW_SEASON_FACTORS["summer"], BDEW_SEASON_FACTORS["transition"]),
+        np.where(is_summer, BDEW_SEASON_FACTORS["summer"], BDEW_SEASON_FACTORS["transition"]),
     )
 
 
@@ -346,8 +340,6 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
     batt_discharge_total = 0.0
     grid_export = 0.0
 
-    hourly_direct_self_used = np.zeros_like(pv_kw, dtype=float)
-    hourly_battery_self_used = np.zeros_like(pv_kw, dtype=float)
     hourly_self_used = np.zeros_like(pv_kw, dtype=float)
     hourly_export = np.zeros_like(pv_kw, dtype=float)
     hourly_grid_import = np.zeros_like(load_kw, dtype=float)
@@ -379,8 +371,6 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
         else:
             imported_this_hr = deficit
 
-        hourly_direct_self_used[idx] = direct
-        hourly_battery_self_used[idx] = discharged_this_hr
         hourly_self_used[idx] = direct + discharged_this_hr
         hourly_export[idx] = exported_this_hr
         hourly_grid_import[idx] = imported_this_hr
@@ -397,8 +387,6 @@ def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: fl
         "exported_kwh": float(grid_export),
         "imported_kwh": float(hourly_grid_import.sum()),
         "self_sufficiency_pct": (served_self_use / max(total_load, 1e-6)) * 100.0,
-        "hourly_direct_self_used_kw": hourly_direct_self_used,
-        "hourly_battery_self_used_kw": hourly_battery_self_used,
         "hourly_self_used_kw": hourly_self_used,
         "hourly_export_kw": hourly_export,
         "hourly_grid_import_kw": hourly_grid_import,
@@ -533,7 +521,7 @@ def recommend_battery_size(
                     )
                 elif has_heat_pump:
                     best_reason = (
-                        f"Recommended: {b_kwh} kWh Battery — buffers shoulder-season PV surplus while keeping incremental step payback "
+                        f"Recommended: {b_kwh} kWh Battery — buffers shoulder-season electric heating & PV surplus while keeping incremental step payback "
                         f"within threshold (~{step_payback:.1f} yrs; ~{cand['self_sufficiency_pct']}% self-sufficiency)."
                     )
                 else:
@@ -562,24 +550,6 @@ def build_monthly_summary_df(pv_kw: np.ndarray, load_kw: np.ndarray, flow: dict)
     monthly.index = monthly.index.strftime("%b")
     monthly.index.name = "Month"
     return monthly.round(1)
-
-
-def build_seasonal_summary_df(pv_kw: np.ndarray, flow: dict) -> pd.DataFrame:
-    day_of_year = np.arange(8760) // 24
-    seasons = _bdew_season_labels_for_day_of_year(day_of_year)
-    df = pd.DataFrame(
-        {
-            "Season": seasons,
-            "PV Yield (kWh)": pv_kw,
-            "Direct Self-Use (kWh)": flow["hourly_direct_self_used_kw"],
-            "Battery Self-Use (kWh)": flow["hourly_battery_self_used_kw"],
-            "Grid Export (kWh)": flow["hourly_export_kw"],
-            "Grid Import (kWh)": flow["hourly_grid_import_kw"],
-        }
-    )
-    grouped = df.groupby("Season", sort=False).sum().round(1)
-    ordered = [s for s in ("Winter", "Transition", "Summer") if s in grouped.index]
-    return grouped.reindex(ordered)
 
 
 # ==============================================================================
@@ -655,7 +625,6 @@ def run_feasibility_configurator(
     selected_kwh = recommended_kwh if battery_kwh is None else int(battery_kwh)
     selected = next((c for c in candidates if c["battery_kwh"] == selected_kwh), candidates[0])
     monthly_df = build_monthly_summary_df(pv_kw, load_kw, selected["_flow"])
-    seasonal_df = build_seasonal_summary_df(pv_kw, selected["_flow"])
 
     clean_options = {
         c["battery_kwh"]: {k: v for k, v in c.items() if not k.startswith("_")}
@@ -682,7 +651,6 @@ def run_feasibility_configurator(
         "profit_20yr_eur": selected["profit_20yr_eur"],
         "all_battery_options": clean_options,
         "monthly_summary": monthly_df,
-        "seasonal_summary": seasonal_df,
         "hourly_pv_kw": pv_kw,
         "hourly_load_kw": load_kw,
         "hourly_soc_kwh": selected["_flow"]["hourly_soc_kwh"],
