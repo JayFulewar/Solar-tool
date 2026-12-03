@@ -212,9 +212,13 @@ def _align_pvgis_to_local_year(series: pd.Series, year: int = 2023) -> np.ndarra
         else:
             s.index = s.index.tz_convert("UTC")
 
-        # Convert UTC -> Europe/Berlin, floor :10/:30 minute offsets to exact local hour
+        # Floor :10/:30 minute offsets in UTC first (UTC has no DST transitions)
+        s.index = s.index.floor("1h")
+        s = s[~s.index.duplicated(keep="first")].sort_index()
+
+        # Convert UTC -> Europe/Berlin, then drop tz info for local wall-clock hours
         s_berlin = s.tz_convert("Europe/Berlin")
-        local_wall_index = s_berlin.index.floor("1h").tz_localize(None)
+        local_wall_index = s_berlin.index.tz_localize(None)
         s_local = pd.Series(s_berlin.to_numpy(dtype=float), index=local_wall_index)
         s_local = s_local[~s_local.index.duplicated(keep="first")].sort_index()
 
