@@ -4,3 +4,4 @@ pvlib
 pandas
 numpy
 oemof.demand
+scipy
