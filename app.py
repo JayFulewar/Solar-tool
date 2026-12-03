@@ -47,9 +47,10 @@ with st.sidebar:
         custom_roof_area_m2 = st.number_input(
             "Gross Roof Area (m²)",
             min_value=10.0,
-            max_value=500.0,
+            max_value=150.0,
             value=60.0,
             step=1.0,
+            help="Up to 150 m² (residential systems up to 30 kWp eligible for 0% VAT).",
         )
 
     roof_type = st.selectbox(
@@ -60,11 +61,13 @@ with st.sidebar:
 
     direction = st.selectbox(
         "Primary Roof Orientation",
-        options=["south", "east_west", "north"],
+        options=["south", "east_west", "east", "west", "north"],
         disabled=(roof_type == "flat"),
         format_func=lambda d: {
             "south": "South (Optimal)",
-            "east_west": "East / West",
+            "east_west": "East / West (Split)",
+            "east": "East",
+            "west": "West",
             "north": "North",
         }[d],
     )
@@ -118,6 +121,7 @@ with st.sidebar:
             max_value=25000,
             value=3800,
             step=100,
+            help="Exclude EV or heat pump consumption here if you check those boxes below.",
         )
         monthly_bill_eur = None
     else:
@@ -133,8 +137,20 @@ with st.sidebar:
 
     st.subheader("4. Lifestyle & Future Loads")
     daytime_home = st.checkbox("Someone is home during the day (Home office / family)", value=False)
+
     has_ev = st.checkbox("Electric Vehicle charged at home (+2,800 kWh/yr)", value=False)
+    ev_already_on_bill = (
+        st.checkbox("EV charging is already included in my monthly bill", value=False)
+        if (has_ev and usage_mode == "bill")
+        else False
+    )
+
     has_heat_pump = st.checkbox("Heat Pump heating (+3,500 kWh/yr)", value=False)
+    hp_already_on_bill = (
+        st.checkbox("Heat pump is already included in my monthly bill", value=False)
+        if (has_heat_pump and usage_mode == "bill")
+        else False
+    )
 
     run_btn = st.button("Calculate Feasibility", type="primary", width="stretch")
 
@@ -160,6 +176,8 @@ if run_btn or "results" not in st.session_state:
                 daytime_home=daytime_home,
                 has_ev=has_ev,
                 has_heat_pump=has_heat_pump,
+                ev_already_on_bill=ev_already_on_bill,
+                hp_already_on_bill=hp_already_on_bill,
             )
     except Exception as exc:
         st.error(str(exc))
@@ -284,7 +302,8 @@ monthly_chart = (
 )
 st.altair_chart(monthly_chart, width="stretch")
 st.caption(
-    "Note: Estimates use 2026 German residential turnkey market bands (0% VAT), EU PVGIS satellite weather data "
-    "aligned to Europe/Berlin local time, and BDEW h0_dyn standard household load profiles. Final binding prices "
-    "depend on roof geometry, scaffolding, cable routing, and meter cabinet (Zählerschrank) requirements."
+    "Note: Estimates assume 2026 German residential turnkey market bands (0% VAT for systems up to 30 kWp), "
+    "constant annual yield, full statutory EEG feed-in compensation, EU PVGIS satellite weather data aligned to "
+    "Europe/Berlin local time, and BDEW h0_dyn household load profiles. Final binding quotes depend on roof "
+    "geometry, shading, scaffolding, and meter cabinet (Zählerschrank) requirements."
 )
