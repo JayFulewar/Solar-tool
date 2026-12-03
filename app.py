@@ -1,3 +1,4 @@
+import altair as alt
 import pandas as pd
 import streamlit as st
 from engine import PANEL_TIERS, ROOF_PRESETS_M2, run_feasibility_configurator
@@ -5,20 +6,6 @@ from engine import PANEL_TIERS, ROOF_PRESETS_M2, run_feasibility_configurator
 st.set_page_config(page_title="Solar Check", page_icon="☀️", layout="wide")
 st.title("☀️ Solar & Battery Check for Your Home")
 
-MONTH_LABELS = {
-    "Jan": "01-Jan",
-    "Feb": "02-Feb",
-    "Mar": "03-Mar",
-    "Apr": "04-Apr",
-    "May": "05-May",
-    "Jun": "06-Jun",
-    "Jul": "07-Jul",
-    "Aug": "08-Aug",
-    "Sep": "09-Sep",
-    "Oct": "10-Oct",
-    "Nov": "11-Nov",
-    "Dec": "12-Dec",
-}
 MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 LOAD_PROFILES = {
@@ -77,9 +64,27 @@ def _ordered_monthly_df(monthly_df: pd.DataFrame) -> pd.DataFrame:
     if isinstance(df.index, pd.DatetimeIndex):
         df.index = df.index.strftime("%b")
     df = df.reindex([m for m in MONTH_ORDER if m in df.index])
-    df.index = [MONTH_LABELS.get(m, m) for m in df.index]
+    df.index = df.index.astype(str)
     df.index.name = "Month"
     return df
+
+
+def _render_grouped_month_bar(df: pd.DataFrame, columns: list[str], height: int = 300) -> None:
+    plot_df = df[columns].reset_index()
+    melted = plot_df.melt(id_vars="Month", var_name="Series", value_name="kWh")
+    chart = (
+        alt.Chart(melted)
+        .mark_bar()
+        .encode(
+            x=alt.X("Month:N", sort=None, title="Month"),
+            y=alt.Y("kWh:Q", title="Energy (kWh)"),
+            color=alt.Color("Series:N", title=""),
+            xOffset="Series:N",
+            tooltip=["Month", "Series", alt.Tooltip("kWh:Q", format=",.1f")],
+        )
+        .properties(height=height)
+    )
+    st.altair_chart(chart, use_container_width=True)
 
 
 def _build_cumulative_cashflow_df(res: dict) -> pd.DataFrame:
@@ -377,10 +382,11 @@ try:
 
         with g1:
             st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
-            monthly_chart_df = monthly_df[
-                ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"]
-            ]
-            st.bar_chart(monthly_chart_df, height=300)
+            _render_grouped_month_bar(
+                monthly_df,
+                ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"],
+                height=300,
+            )
 
         with g2:
             st.markdown(f"**Battery Sizing Comparison (★ Recommended: {res['recommended_battery_kwh']} kWh)**")
@@ -404,8 +410,13 @@ try:
             },
             index=monthly_df.index,
         )
+        monthly_grid_df.index.name = "Month"
         st.markdown("**Monthly Self-Use vs. Grid Export & Grid Import (kWh)**")
-        st.bar_chart(monthly_grid_df, height=300)
+        _render_grouped_month_bar(
+            monthly_grid_df,
+            ["Self-Used Solar (kWh)", "Grid Export (kWh)", "Est. Grid Import (kWh)"],
+            height=300,
+        )
 
     with st.expander("Key Engineering & Economic Assumptions"):
         assump = res["assumptions"]
