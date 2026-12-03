@@ -1,7 +1,7 @@
 import altair as alt
 import pandas as pd
 import streamlit as st
-from engine import PANEL_TIERS, ROOF_PRESETS_M2, VALID_BATTERY_SIZES_KWH, run_feasibility_configurator
+from engine import PANEL_TIERS, ROOF_PRESETS_M2, run_feasibility_configurator
 
 st.set_page_config(page_title="Solar Check", page_icon="☀️", layout="wide")
 st.title("☀️ Solar & Battery Check for Your Home")
@@ -80,20 +80,6 @@ def _render_grouped_month_bar(df: pd.DataFrame, columns: list[str], height: int 
     st.altair_chart(chart, width="stretch")
 
 
-def _format_payback_range(payback_tuple: tuple[float | None, float | None]) -> str:
-    low, high = payback_tuple
-    if low is None or high is None:
-        return "N/A"
-    return f"{low} – {high} yrs"
-
-
-def _payback_midpoint_or_none(payback_tuple: tuple[float | None, float | None]) -> float | None:
-    low, high = payback_tuple
-    if low is None or high is None:
-        return None
-    return round((float(low) + float(high)) / 2.0, 1)
-
-
 def _build_cumulative_cashflow_df(res: dict) -> pd.DataFrame:
     years = int(res["assumptions"]["analysis_years"])
     deg = float(res["assumptions"]["pv_annual_degradation"])
@@ -136,13 +122,12 @@ def _build_styled_battery_table(options: dict, recommended_kwh: int):
     for b_kwh, opt in options.items():
         is_rec = b_kwh == recommended_kwh
         label = f"{b_kwh} kWh ★" if is_rec else f"{b_kwh} kWh"
-        payback_mid = _payback_midpoint_or_none(opt["payback_years"])
         rows.append(
             {
                 "_kwh": b_kwh,
                 "Battery": label,
                 "Self-Sufficiency (%)": float(opt["self_sufficiency_pct"]),
-                "Payback Midpoint (yrs)": payback_mid if payback_mid is not None else float("nan"),
+                "Payback Midpoint (yrs)": round(sum(opt["payback_years"]) / 2.0, 1),
                 "20-Yr Profit Midpoint (€)": round(sum(opt["profit_20yr_eur"]) / 2.0),
             }
         )
@@ -162,7 +147,7 @@ def _build_styled_battery_table(options: dict, recommended_kwh: int):
     return display_df.style.apply(_highlight_row, axis=1).format(
         {
             "Self-Sufficiency (%)": "{:.0f}%",
-            "Payback Midpoint (yrs)": lambda v: "N/A" if pd.isna(v) else f"{v:.1f}",
+            "Payback Midpoint (yrs)": "{:.1f}",
             "20-Yr Profit Midpoint (€)": "€{:,.0f}",
         }
     )
@@ -181,7 +166,6 @@ def _cached_success_configurator(
     has_heat_pump: bool,
     panel_tier: str,
     battery_kwh: int | None,
-    max_inverter_kw: float | None,
 ) -> dict:
     res = run_feasibility_configurator(
         postal_code=postal_code,
@@ -196,7 +180,6 @@ def _cached_success_configurator(
         panel_tier=panel_tier,
         battery_kwh=battery_kwh,
         old_fuse_box=False,
-        max_inverter_kw=max_inverter_kw,
     )
     if not res["pvgis_available"]:
         raise RuntimeError("PVGIS unavailable")
@@ -215,7 +198,6 @@ def cached_run_configurator(
     has_heat_pump: bool,
     panel_tier: str,
     battery_kwh: int | None,
-    max_inverter_kw: float | None,
 ) -> dict:
     clean_plz = postal_code.strip()
     try:
@@ -231,7 +213,6 @@ def cached_run_configurator(
             has_heat_pump=has_heat_pump,
             panel_tier=panel_tier,
             battery_kwh=battery_kwh,
-            max_inverter_kw=max_inverter_kw,
         )
     except RuntimeError:
         return run_feasibility_configurator(
@@ -246,7 +227,6 @@ def cached_run_configurator(
             panel_tier=panel_tier,
             battery_kwh=battery_kwh,
             old_fuse_box=False,
-            max_inverter_kw=max_inverter_kw,
         )
 
 
@@ -312,7 +292,7 @@ with st.sidebar:
     )
 
 st.subheader("2. Hardware Options")
-col1, col2, col3 = st.columns(3)
+col1, col2 = st.columns(2)
 
 with col1:
     panel_tier = st.selectbox(
@@ -329,24 +309,10 @@ with col2:
         if auto_batt
         else st.radio(
             "Battery size (kWh)",
-            options=list(VALID_BATTERY_SIZES_KWH),
+            options=[0, 5, 10, 15],
             index=2,
             horizontal=True,
         )
-    )
-
-with col3:
-    use_inv_limit = st.checkbox("Cap battery power by inverter rating", value=False)
-    max_inverter_kw: float | None = (
-        st.number_input(
-            "Max battery inverter power (kW)",
-            min_value=0.5,
-            max_value=30.0,
-            value=6.0,
-            step=0.5,
-        )
-        if use_inv_limit
-        else None
     )
 
 try:
@@ -362,7 +328,6 @@ try:
         has_heat_pump=profile_cfg["has_heat_pump"],
         panel_tier=panel_tier,
         battery_kwh=battery_input,
-        max_inverter_kw=max_inverter_kw,
     )
 
     active_area_m2 = roof_area_m2 if roof_area_m2 is not None else ROOF_PRESETS_M2[roof_preset]
@@ -381,88 +346,4 @@ try:
 
     st.info(res["recommendation_reason"])
 
-    yield_dependent_ok = res["pvgis_available"]
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("System Size", f"{res['system_size_kwp']} kWp", f"{res['panel_count']} panels")
-    c2.metric(
-        "Battery",
-        f"{res['selected_battery_kwh']} kWh",
-        f"Self-sufficiency: {res['self_sufficiency_pct']}%" if yield_dependent_ok else "N/A",
-    )
-    c3.metric("Turnkey Cost", f"€{res['turnkey_cost_eur'][0]:,} – €{res['turnkey_cost_eur'][1]:,}")
-    c4.metric(
-        "Payback",
-        _format_payback_range(res["payback_years"]) if yield_dependent_ok else "N/A",
-        f"{res['annual_yield_kwh']:,} kWh/yr" if yield_dependent_ok else "No PVGIS yield",
-    )
-
-    p1, p2 = st.columns(2)
-    p1.metric(
-        "Annual Savings",
-        f"€{res['annual_savings_eur'][0]:,} – €{res['annual_savings_eur'][1]:,} / yr" if yield_dependent_ok else "N/A",
-    )
-    p2.metric(
-        "20-Year Profit",
-        f"€{res['profit_20yr_eur'][0]:,} – €{res['profit_20yr_eur'][1]:,}" if yield_dependent_ok else "N/A",
-    )
-
-    if yield_dependent_ok:
-        st.divider()
-        st.subheader("3. Visual Energy & Economics Breakdown")
-
-        g1, g2 = st.columns(2)
-
-        with g1:
-            st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
-            _render_grouped_month_bar(
-                monthly_df,
-                ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"],
-                height=300,
-            )
-
-        with g2:
-            st.markdown(f"**Battery Sizing Comparison (★ Recommended: {res['recommended_battery_kwh']} kWh)**")
-            styled_batt = _build_styled_battery_table(
-                res["all_battery_options"], res["recommended_battery_kwh"]
-            )
-            st.dataframe(styled_batt, width="stretch", hide_index=True, height=210)
-
-        st.divider()
-        st.markdown("**20-Year Cumulative Net Cash Flow (Midpoint Estimate, Undiscounted)**")
-        cashflow_df = _build_cumulative_cashflow_df(res)
-        st.line_chart(cashflow_df, height=300)
-
-        monthly_grid_df = pd.DataFrame(
-            {
-                "Self-Used Solar (kWh)": monthly_df["Self-Used Solar (kWh)"],
-                "Grid Export (kWh)": monthly_df["Grid Export (kWh)"],
-                "Est. Grid Import (kWh)": (
-                    monthly_df["Household Load (kWh)"] - monthly_df["Self-Used Solar (kWh)"]
-                ).clip(lower=0.0),
-            },
-            index=monthly_df.index,
-        )
-        monthly_grid_df.index.name = "Month"
-        st.markdown("**Monthly Self-Use vs. Grid Export & Grid Import (kWh)**")
-        _render_grouped_month_bar(
-            monthly_grid_df,
-            ["Self-Used Solar (kWh)", "Grid Export (kWh)", "Est. Grid Import (kWh)"],
-            height=300,
-        )
-
-    with st.expander("Key Engineering & Economic Assumptions"):
-        assump = res["assumptions"]
-        st.markdown(
-            f"""
-- **Load profile:** BDEW H0-style seasonal (`winter` / `transition` / `summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights normalized to your annual kWh, with heating and EV profile overlays
-- **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
-- **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years (nominal/undiscounted cash flow)
-- **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power (optionally bounded by inverter kW), {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve on conservative bound
-- **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
-- **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp (EEG 2023 surplus rates, 1 Aug – 31 Dec 2026)
-            """
-        )
-
-except Exception as exc:
-    st.error(f"Error: {exc}")
+    yield_dependent_ok = res["
