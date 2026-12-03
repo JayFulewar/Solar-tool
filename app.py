@@ -5,6 +5,8 @@ from engine import PANEL_TIERS, ROOF_PRESETS_M2, run_feasibility_configurator
 st.set_page_config(page_title="Solar Check", page_icon="☀️", layout="wide")
 st.title("☀️ Solar & Battery Check for Your Home")
 
+MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
 LOAD_PROFILES = {
     "standard_away": {
         "label": "Standard (Away during day)",
@@ -56,17 +58,33 @@ def _sync_annual_kwh_from_profile() -> None:
     st.session_state["annual_kwh"] = LOAD_PROFILES[selected_key]["default_kwh"]
 
 
+def _ordered_monthly_df(monthly_df: pd.DataFrame) -> pd.DataFrame:
+    df = monthly_df.copy()
+    if isinstance(df.index, pd.DatetimeIndex):
+        df.index = df.index.strftime("%b")
+    cat_index = pd.CategoricalIndex(df.index, categories=MONTH_ORDER, ordered=True)
+    df.index = cat_index
+    df = df.sort_index()
+    df.index = df.index.astype(str)
+    df.index.name = "Month"
+    return df
+
+
 def _build_cumulative_cashflow_df(res: dict) -> pd.DataFrame:
     years = int(res["assumptions"]["analysis_years"])
     deg = float(res["assumptions"]["pv_annual_degradation"])
+    deg_factor = (1.0 - (1.0 - deg) ** years) / max(deg, 1e-6)
+    # Average annual degradation multiplier across the analysis window
+    avg_deg_mult = deg_factor / years
+
     batt_reserve = res["selected_battery_kwh"] * float(res["assumptions"]["battery_reserve_eur_per_kwh"])
 
     capex_mid = sum(res["turnkey_cost_eur"]) / 2.0
-    ann_sav_mid = sum(res["annual_savings_eur"]) / 2.0
+    yr1_sav_mid = sum(res["annual_savings_eur"]) / 2.0
 
     pv_only_opt = res["all_battery_options"].get(0, res)
     pv_only_capex_mid = sum(pv_only_opt["turnkey_cost_eur"]) / 2.0
-    pv_only_sav_mid = sum(pv_only_opt["annual_savings_eur"]) / 2.0
+    pv_only_yr1_sav_mid = sum(pv_only_opt["annual_savings_eur"]) / 2.0
 
     rows = []
     cum_selected = -capex_mid
@@ -74,10 +92,9 @@ def _build_cumulative_cashflow_df(res: dict) -> pd.DataFrame:
 
     for yr in range(0, years + 1):
         if yr > 0:
-            deg_mult = (1.0 - deg) ** (yr - 1)
-            cum_selected += ann_sav_mid * deg_mult
-            cum_pv_only += pv_only_sav_mid * deg_mult
-            if yr == years // 2:
+            cum_selected += yr1_sav_mid * avg_deg_mult
+            cum_pv_only += pv_only_yr1_sav_mid * avg_deg_mult
+            if yr == years // 2 and res["selected_battery_kwh"] > 0:
                 cum_selected -= batt_reserve
 
         rows.append(
@@ -91,18 +108,34 @@ def _build_cumulative_cashflow_df(res: dict) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("Year")
 
 
-def _style_battery_table(df: pd.DataFrame, recommended_kwh: int):
-    target_label = f"{recommended_kwh} kWh"
+def _build_styled_battery_table(options: dict, recommended_kwh: int):
+    rows = []
+    for b_kwh, opt in options.items():
+        is_rec = b_kwh == recommended_kwh
+        label = f"{b_kwh} kWh ★" if is_rec else f"{b_kwh} kWh"
+        rows.append(
+            {
+                "_kwh": b_kwh,
+                "Battery": label,
+                "Self-Sufficiency (%)": float(opt["self_sufficiency_pct"]),
+                "Payback Midpoint (yrs)": round(sum(opt["payback_years"]) / 2.0, 1),
+                "20-Yr Profit Midpoint (€)": round(sum(opt["profit_20yr_eur"]) / 2.0),
+            }
+        )
+
+    df = pd.DataFrame(rows)
+    rec_mask = df["_kwh"] == recommended_kwh
+    display_df = df.drop(columns=["_kwh"])
 
     def _highlight_row(row: pd.Series) -> list[str]:
-        if row.name == target_label:
+        if bool(rec_mask.loc[row.name]):
             return [
-                "background-color: rgba(46, 160, 67, 0.22); font-weight: 600;"
+                "background-color: rgba(46, 160, 67, 0.24); font-weight: 700;"
                 for _ in row
             ]
         return ["" for _ in row]
 
-    return df.style.apply(_highlight_row, axis=1).format(
+    return display_df.style.apply(_highlight_row, axis=1).format(
         {
             "Self-Sufficiency (%)": "{:.0f}%",
             "Payback Midpoint (yrs)": "{:.1f}",
@@ -284,6 +317,7 @@ try:
     )
 
     active_area_m2 = roof_area_m2 if roof_area_m2 is not None else ROOF_PRESETS_M2[roof_preset]
+    monthly_df = _ordered_monthly_df(res["monthly_summary"])
 
     st.divider()
     st.subheader(f"Results — {res['location']}")
@@ -332,38 +366,30 @@ try:
 
         with g1:
             st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
-            monthly_chart_df = res["monthly_summary"][
+            monthly_chart_df = monthly_df[
                 ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"]
             ]
             st.bar_chart(monthly_chart_df, height=300)
 
         with g2:
-            st.markdown(f"**Battery Sizing Comparison (Recommended: {res['recommended_battery_kwh']} kWh)**")
-            batt_rows = []
-            for b_kwh, opt in res["all_battery_options"].items():
-                batt_rows.append(
-                    {
-                        "Battery": f"{b_kwh} kWh",
-                        "Self-Sufficiency (%)": float(opt["self_sufficiency_pct"]),
-                        "Payback Midpoint (yrs)": round(sum(opt["payback_years"]) / 2.0, 1),
-                        "20-Yr Profit Midpoint (€)": round(sum(opt["profit_20yr_eur"]) / 2.0),
-                    }
-                )
-            batt_df = pd.DataFrame(batt_rows).set_index("Battery")
-            styled_batt = _style_battery_table(batt_df, res["recommended_battery_kwh"])
-            st.dataframe(styled_batt, use_container_width=True, height=220)
+            st.markdown(f"**Battery Sizing Comparison (★ Recommended: {res['recommended_battery_kwh']} kWh)**")
+            styled_batt = _build_styled_battery_table(
+                res["all_battery_options"], res["recommended_battery_kwh"]
+            )
+            st.dataframe(styled_batt, use_container_width=True, hide_index=True, height=210)
 
         st.divider()
         st.markdown("**20-Year Cumulative Net Cash Flow (Midpoint Estimate)**")
         cashflow_df = _build_cumulative_cashflow_df(res)
         st.line_chart(cashflow_df, height=300)
 
-        monthly_df = res["monthly_summary"]
         monthly_grid_df = pd.DataFrame(
             {
                 "Self-Used Solar (kWh)": monthly_df["Self-Used Solar (kWh)"],
                 "Grid Export (kWh)": monthly_df["Grid Export (kWh)"],
-                "Est. Grid Import (kWh)": (monthly_df["Household Load (kWh)"] - monthly_df["Self-Used Solar (kWh)"]).clip(lower=0.0),
+                "Est. Grid Import (kWh)": (
+                    monthly_df["Household Load (kWh)"] - monthly_df["Self-Used Solar (kWh)"]
+                ).clip(lower=0.0),
             },
             index=monthly_df.index,
         )
