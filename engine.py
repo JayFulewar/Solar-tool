@@ -21,6 +21,7 @@ CACHE_DIR.mkdir(exist_ok=True)
 PVGIS_START_YEAR = 2023
 PVGIS_END_YEAR = 2023
 PV_SYSTEM_LOSS_PCT = 10.0  # cabling, inverter, soiling, mismatch (%)
+VALID_BATTERY_SIZES_KWH = (0, 5, 10, 15)
 
 ASSUMPTIONS = {
     "pack_factor_slanted": 0.75,
@@ -36,6 +37,9 @@ ASSUMPTIONS = {
     "fixed_meter_fee_eur_mo": 12.0,
     "min_inferred_annual_kwh": 1200.0,
     "analysis_years": 20,
+    "reference_base_kwh": 3500.0,
+    "nominal_ev_kwh": 2800.0,
+    "nominal_heating_kwh": 3500.0,
 }
 
 ROOF_PRESETS_M2 = {
@@ -133,6 +137,15 @@ def _get_nominatim(country: str) -> pgeocode.Nominatim:
     return _NOMINATIM_CACHE[code]
 
 
+def _clean_geo_text(value: object, fallback: str) -> str:
+    if value is None or pd.isna(value):
+        return fallback
+    text = str(value).strip()
+    if not text or text.lower() == "nan":
+        return fallback
+    return text
+
+
 def resolve_location(postal_code: str, country: str = "DE") -> dict:
     code = str(postal_code).strip()
     if not code:
@@ -144,8 +157,8 @@ def resolve_location(postal_code: str, country: str = "DE") -> dict:
     return {
         "postal_code": code,
         "country": country.upper(),
-        "place": str(loc.place_name),
-        "state": str(loc.state_name),
+        "place": _clean_geo_text(loc.place_name, "Unknown location"),
+        "state": _clean_geo_text(loc.state_name, country.upper()),
         "lat": float(loc.latitude),
         "lon": float(loc.longitude),
     }
@@ -282,6 +295,7 @@ def build_hourly_load(
     has_heat_pump: bool = False,
 ) -> np.ndarray:
     """Builds an 8,760-hour BDEW H0-style load profile scaled to annual_kwh."""
+    target_kwh = max(0.0, float(annual_kwh))
     hours = np.arange(8760)
     day_of_year = hours // 24
     hour_of_day = hours % 24
@@ -300,17 +314,18 @@ def build_hourly_load(
     season_weight = _bdew_season_for_day_of_year(day_of_year)
     midday_shift = np.where(
         (hour_of_day >= 9) & (hour_of_day <= 16),
-        0.18 if daytime_home else -0.05,
+        0.12 if daytime_home else -0.04,
         0.0,
     )
 
-    shape = np.maximum(0.10, day_type_weight * season_weight + midday_shift)
+    base_shape = np.maximum(0.10, day_type_weight * season_weight + midday_shift)
+    base_kw = base_shape * (ASSUMPTIONS["reference_base_kwh"] / base_shape.sum())
+    total_kw = base_kw.copy()
 
     if has_ev:
         peak_hr = 14.5 if daytime_home else 18.5
         ev_window = np.exp(-0.5 * ((hour_of_day - peak_hr) / 2.2) ** 2)
-        ev_unit = ev_window / ev_window.sum()
-        shape = shape + (2800.0 / 3500.0) * ev_unit * shape.sum()
+        total_kw += ev_window * (ASSUMPTIONS["nominal_ev_kwh"] / ev_window.sum())
 
     if has_heat_pump:
         winter_weight = np.where(
@@ -320,19 +335,30 @@ def build_hourly_load(
         )
         hp_daily = 0.75 + 0.25 * np.exp(-0.5 * ((hour_of_day - 14.0) / 4.0) ** 2)
         hp_shape = winter_weight * hp_daily
-        hp_unit = hp_shape / hp_shape.sum()
-        shape = shape + hp_unit * shape.sum()
+        total_kw += hp_shape * (ASSUMPTIONS["nominal_heating_kwh"] / hp_shape.sum())
 
-    return shape * (float(annual_kwh) / shape.sum())
+    current_sum = float(total_kw.sum())
+    if current_sum <= 0.0:
+        return np.full(8760, target_kwh / 8760.0, dtype=float)
+    return total_kw * (target_kwh / current_sum)
 
 
 # ==============================================================================
 # 5. 8,760-HOUR BATTERY SIMULATION & AUTOMATIC BATTERY RECOMMENDATION
 # ==============================================================================
 
-def simulate_energy_flow(pv_kw: np.ndarray, load_kw: np.ndarray, battery_kwh: float) -> dict:
+def simulate_energy_flow(
+    pv_kw: np.ndarray,
+    load_kw: np.ndarray,
+    battery_kwh: float,
+    max_inverter_kw: float | None = None,
+) -> dict:
     usable_cap = max(0.0, float(battery_kwh)) * ASSUMPTIONS["usable_dod"]
-    max_power = max(0.0, float(battery_kwh)) * ASSUMPTIONS["max_c_rate"]
+    c_rate_power = max(0.0, float(battery_kwh)) * ASSUMPTIONS["max_c_rate"]
+    if max_inverter_kw is not None:
+        max_power = min(c_rate_power, max(0.0, float(max_inverter_kw)))
+    else:
+        max_power = c_rate_power
     eta_c = ASSUMPTIONS["charge_eff"]
     eta_d = ASSUMPTIONS["discharge_eff"]
 
@@ -426,8 +452,9 @@ def _evaluate_battery_option(
     fuse_box_high: float,
     cost_per_kwp_band: tuple[float, float],
     has_yield_data: bool,
+    max_inverter_kw: float | None = None,
 ) -> dict:
-    flow = simulate_energy_flow(pv_kw, load_kw, float(battery_kwh))
+    flow = simulate_energy_flow(pv_kw, load_kw, float(battery_kwh), max_inverter_kw=max_inverter_kw)
     batt_low, batt_high = BATTERY_PRICES_EUR[battery_kwh]
 
     pv_capex_low = exact_kwp * cost_per_kwp_band[0] * flat_surcharge_low
@@ -450,8 +477,8 @@ def _evaluate_battery_option(
             "self_sufficiency_pct": 0,
             "turnkey_cost_eur": (int(round(cost_low, -2)), int(round(cost_high, -2))),
             "annual_savings_eur": (0, 0),
-            "payback_years": (0.0, 0.0),
-            "profit_20yr_eur": (0, 0),
+            "payback_years": (None, None),
+            "profit_20yr_eur": (int(round(-cost_high, -2)), int(round(-cost_low, -2))),
             "_raw_cost_mid": (cost_low + cost_high) / 2.0,
             "_raw_savings_mid": 0.0,
             "_flow": flow,
@@ -518,32 +545,36 @@ def recommend_battery_size(
         step_cost = cand["_raw_cost_mid"] - prev_cand["_raw_cost_mid"]
         step_savings = cand["_raw_savings_mid"] - prev_cand["_raw_savings_mid"]
 
-        if step_savings > 10.0 and step_cost > 0.0:
-            step_payback = step_cost / step_savings
-            if step_payback <= max_step_payback:
-                best_kwh = b_kwh
-                if has_ev and b_kwh >= 10:
-                    best_reason = (
-                        f"Recommended: {b_kwh} kWh Battery — shifts daytime PV surplus toward evening household and EV loads "
-                        f"(~{cand['self_sufficiency_pct']}% self-sufficiency; incremental step payback ~{step_payback:.1f} yrs)."
-                    )
-                elif has_heat_pump:
-                    best_reason = (
-                        f"Recommended: {b_kwh} kWh Battery — buffers shoulder-season electric heating & PV surplus while keeping incremental step payback "
-                        f"within threshold (~{step_payback:.1f} yrs; ~{cand['self_sufficiency_pct']}% self-sufficiency)."
-                    )
-                else:
-                    best_reason = (
-                        f"Recommended: {b_kwh} kWh Battery — raises self-sufficiency to ~{cand['self_sufficiency_pct']}% "
-                        f"with an incremental step payback of ~{step_payback:.1f} yrs."
-                    )
+        if step_savings <= 10.0 or step_cost <= 0.0:
+            break
 
+        step_payback = step_cost / step_savings
+        if step_payback > max_step_payback:
+            break
+
+        best_kwh = b_kwh
+        if has_ev and b_kwh >= 10:
+            best_reason = (
+                f"Recommended: {b_kwh} kWh Battery — shifts daytime PV surplus toward evening household and EV loads "
+                f"(~{cand['self_sufficiency_pct']}% self-sufficiency; incremental step payback ~{step_payback:.1f} yrs)."
+            )
+        elif has_heat_pump:
+            best_reason = (
+                f"Recommended: {b_kwh} kWh Battery — buffers shoulder-season electric heating & PV surplus while keeping incremental step payback "
+                f"within threshold (~{step_payback:.1f} yrs; ~{cand['self_sufficiency_pct']}% self-sufficiency)."
+            )
+        else:
+            best_reason = (
+                f"Recommended: {b_kwh} kWh Battery — raises self-sufficiency to ~{cand['self_sufficiency_pct']}% "
+                f"with an incremental step payback of ~{step_payback:.1f} yrs."
+            )
         prev_cand = cand
 
     return best_kwh, best_reason
 
 
 def build_monthly_summary_df(pv_kw: np.ndarray, load_kw: np.ndarray, flow: dict) -> pd.DataFrame:
+    # Non-leap 8,760-hour reference timeline aligned with _align_to_8760_hours
     idx = pd.date_range("2023-01-01", periods=8760, freq="h")
     df = pd.DataFrame(
         {
@@ -580,7 +611,13 @@ def run_feasibility_configurator(
     panel_tier: str = "all_black",
     battery_kwh: int | None = None,
     old_fuse_box: bool = False,
+    max_inverter_kw: float | None = None,
 ) -> dict:
+    if battery_kwh is not None and int(battery_kwh) not in VALID_BATTERY_SIZES_KWH:
+        raise ValueError(
+            f"Unsupported battery_kwh={battery_kwh}. Expected one of {VALID_BATTERY_SIZES_KWH}."
+        )
+
     loc = resolve_location(postal_code, country)
     grid_low, grid_high = get_state_grid_band(loc["state"])
     grid_mid = (grid_low + grid_high) / 2.0
@@ -617,8 +654,9 @@ def run_feasibility_configurator(
             fuse_box_high=fuse_box_high,
             cost_per_kwp_band=tier["cost_per_kwp"],
             has_yield_data=pvgis_available,
+            max_inverter_kw=max_inverter_kw,
         )
-        for b_size in (0, 5, 10, 15)
+        for b_size in VALID_BATTERY_SIZES_KWH
     ]
 
     recommended_kwh, recommendation_reason = recommend_battery_size(
@@ -631,7 +669,7 @@ def run_feasibility_configurator(
     )
 
     selected_kwh = recommended_kwh if battery_kwh is None else int(battery_kwh)
-    selected = next((c for c in candidates if c["battery_kwh"] == selected_kwh), candidates[0])
+    selected = next(c for c in candidates if c["battery_kwh"] == selected_kwh)
     monthly_df = build_monthly_summary_df(pv_kw, load_kw, selected["_flow"])
 
     clean_options = {
