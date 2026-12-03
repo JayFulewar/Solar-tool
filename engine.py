@@ -202,4 +202,403 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
     elif direction == "north":
         orientations = [(35, 0)]               # 35 deg North
     else:
-        raise ValueError(f"Invalid roof_type='{roof_type}' or direction='{direction})
+        raise ValueError(f"Invalid roof_type='{roof_type}' or direction='{direction}'.")
+
+    try:
+        hourly_curves = []
+        for tilt, azimuth in orientations:
+            data, _ = pvlib.iotools.get_pvgis_hourly(
+                latitude=lat,
+                longitude=lon,
+                start=2023,
+                end=2023,
+                surface_tilt=tilt,
+                surface_azimuth=azimuth,
+                pvcalculation=True,
+                peakpower=1.0,
+                loss=10.0,
+                components=False,
+            )
+            kw = (data["P"].values[:8760]) / 1000.0
+            hourly_curves.append(kw)
+
+        profile = np.mean(hourly_curves, axis=0)
+        np.save(cache_file, profile)
+        return profile
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not fetch real solar data from PVGIS right now ({exc}). "
+            "Please wait a few seconds and try again."
+        ) from exc
+
+
+# ==============================================================================
+# 4. BDEW H0_DYN 8,760-HOUR HOUSEHOLD LOAD & BATTERY SIMULATION
+# ==============================================================================
+
+def build_hourly_load(
+    annual_kwh: float,
+    year: int = 2023,
+    daytime_home: bool = False,
+    has_ev: bool = False,
+    has_heat_pump: bool = False,
+) -> np.ndarray:
+    """
+    Generates an 8,760-hour German residential demand curve (kWh/h) using the official
+    BDEW dynamic household profile (h0_dyn) plus empirical EV and heat pump load blocks.
+    """
+    e_slp = bdew.ElecSlp(year=year)
+    slp_15min = e_slp.get_scaled_profiles({"h0_dyn": float(annual_kwh)})["h0_dyn"]
+
+    # Resample 15-min BDEW intervals to 1-hour steps (8,760 hours)
+    hourly_series = slp_15min.resample("1h").sum()
+    if len(hourly_series) == 8784:
+        feb29 = (hourly_series.index.month == 2) & (hourly_series.index.day == 29)
+        hourly_series = hourly_series[~feb29]
+
+    load_kw = hourly_series.to_numpy(dtype=float)[:8760]
+
+    # Shift ~12% of base household load toward daytime hours if home during the day
+    if daytime_home:
+        hour_of_day = np.arange(8760) % 24
+        daytime_mask = np.where((hour_of_day >= 9) & (hour_of_day <= 16), 1.0, 0.0)
+        shift_kwh = 0.12 * annual_kwh
+        shifted = load_kw + daytime_mask * (shift_kwh / daytime_mask.sum())
+        load_kw = shifted * (annual_kwh / shifted.sum())
+
+    hour_of_day = np.arange(8760) % 24
+
+    # Add EV home charging (+2,800 kWh/yr) in realistic charging windows
+    if has_ev:
+        if daytime_home:
+            ev_mask = np.where((hour_of_day >= 11) & (hour_of_day <= 15), 1.0, 0.0)
+        else:
+            ev_mask = np.where((hour_of_day >= 17) & (hour_of_day <= 21), 1.0, 0.0)
+        load_kw += ev_mask * (2800.0 / ev_mask.sum())
+
+    # Add heat pump demand (+3,500 kWh/yr) weighted by German monthly heating demand (Jan..Dec)
+    if has_heat_pump:
+        monthly_hp_weights = np.array(
+            [0.19, 0.17, 0.13, 0.07, 0.02, 0.00, 0.00, 0.00, 0.02, 0.08, 0.14, 0.18]
+        )
+        month_index = pd.date_range(f"{year}-01-01", periods=8760, freq="1h").month.to_numpy() - 1
+        seasonal_weight = monthly_hp_weights[month_index]
+
+        # Slight daytime boost when heat pump raises hot water / buffer tank temperatures
+        daily_weight = np.where((hour_of_day >= 10) & (hour_of_day <= 16), 1.35, 0.85)
+        hp_shape = seasonal_weight * daily_weight
+        load_kw += hp_shape * (3500.0 / hp_shape.sum())
+
+    return load_kw
+
+
+def simulate_energy_flow(
+    pv_kw: np.ndarray,
+    load_kw: np.ndarray,
+    battery_kwh: float = 0.0,
+) -> tuple[dict, dict]:
+    """
+    Hourly energy balance with realistic LFP battery constraints:
+    - Usable SoC window: 10% to 95% (85% usable capacity)
+    - Max C-rate: 0.5C charge/discharge
+    - One-way charge/discharge efficiency: 96% (~92.2% round-trip)
+
+    Returns (summary_metrics_dict, hourly_arrays_dict).
+    """
+    usable_cap = battery_kwh * 0.85
+    max_power_kw = battery_kwh * 0.50
+    eta = 0.96
+    soc = usable_cap * 0.50
+
+    n_hours = len(pv_kw)
+    direct_arr = np.zeros(n_hours)
+    batt_dis_arr = np.zeros(n_hours)
+    export_arr = np.zeros(n_hours)
+    import_arr = np.zeros(n_hours)
+    soc_arr = np.zeros(n_hours)
+
+    for i, (pv, load) in enumerate(zip(pv_kw, load_kw)):
+        direct = min(pv, load)
+        surplus = pv - direct
+        deficit = load - direct
+
+        exported = 0.0
+        if surplus > 0.0:
+            if usable_cap > 0.0 and soc < usable_cap:
+                charge_in = min(surplus, max_power_kw, (usable_cap - soc) / eta)
+                soc += charge_in * eta
+                surplus -= charge_in
+            exported = surplus
+
+        discharged = 0.0
+        if deficit > 0.0:
+            if usable_cap > 0.0 and soc > 0.0:
+                discharge_out = min(deficit, max_power_kw, soc * eta)
+                soc -= discharge_out / eta
+                discharged = discharge_out
+                deficit -= discharge_out
+
+        direct_arr[i] = direct
+        batt_dis_arr[i] = discharged
+        export_arr[i] = exported
+        import_arr[i] = deficit
+        soc_arr[i] = soc
+
+    direct_self_use = float(direct_arr.sum())
+    batt_discharge_to_load = float(batt_dis_arr.sum())
+    grid_export = float(export_arr.sum())
+    grid_import = float(import_arr.sum())
+    total_pv = float(pv_kw.sum())
+    total_load = float(load_kw.sum())
+    total_self_use = direct_self_use + batt_discharge_to_load
+
+    self_sufficiency_pct = (total_self_use / total_load * 100.0) if total_load > 0 else 0.0
+    self_consumption_pct = (total_self_use / total_pv * 100.0) if total_pv > 0 else 0.0
+
+    summary = {
+        "battery_kwh": battery_kwh,
+        "total_pv_kwh": round(total_pv, 1),
+        "total_load_kwh": round(total_load, 1),
+        "direct_self_use_kwh": round(direct_self_use, 1),
+        "battery_self_use_kwh": round(batt_discharge_to_load, 1),
+        "total_self_use_kwh": round(total_self_use, 1),
+        "grid_export_kwh": round(grid_export, 1),
+        "grid_import_kwh": round(grid_import, 1),
+        "self_sufficiency_pct": round(self_sufficiency_pct, 1),
+        "self_consumption_pct": round(self_consumption_pct, 1),
+    }
+    hourly_arrays = {
+        "direct": direct_arr,
+        "batt_dis": batt_dis_arr,
+        "export": export_arr,
+        "import": import_arr,
+        "soc": soc_arr,
+    }
+    return summary, hourly_arrays
+
+
+# ==============================================================================
+# 5. FULL TECHNO-ECONOMIC FEASIBILITY PIPELINE
+# ==============================================================================
+
+def evaluate_scenario(
+    energy: dict,
+    pv_cost_low: float,
+    pv_cost_high: float,
+    grid_price_low: float,
+    grid_price_high: float,
+    eeg_rate: float,
+) -> dict:
+    batt_kwh = int(energy["battery_kwh"])
+    batt_low, batt_high = BATTERY_PRICES_EUR[batt_kwh]
+
+    capex_low = pv_cost_low + batt_low
+    capex_high = pv_cost_high + batt_high
+
+    self_use = energy["total_self_use_kwh"]
+    export = energy["grid_export_kwh"]
+    eeg_income = export * eeg_rate
+
+    savings_low = (self_use * grid_price_low) + eeg_income
+    savings_high = (self_use * grid_price_high) + eeg_income
+
+    payback_low = round(capex_low / savings_high, 1) if savings_high > 0 else 99.0
+    payback_high = round(capex_high / savings_low, 1) if savings_low > 0 else 99.0
+
+    # Conservative 20-year net gain accounting for minor inverter/O&M allowance
+    om_20yr = 1500.0 if batt_kwh == 0 else 2000.0
+    profit_20yr_low = round((savings_low * 20.0) - capex_high - om_20yr)
+    profit_20yr_high = round((savings_high * 20.0) - capex_low - om_20yr)
+
+    return {
+        **energy,
+        "capex_low_eur": round(capex_low),
+        "capex_high_eur": round(capex_high),
+        "eeg_income_eur": round(eeg_income),
+        "savings_low_eur": round(savings_low),
+        "savings_high_eur": round(savings_high),
+        "payback_low_yrs": payback_low,
+        "payback_high_yrs": payback_high,
+        "profit_20yr_low_eur": profit_20yr_low,
+        "profit_20yr_high_eur": profit_20yr_high,
+    }
+
+
+def recommend_battery_size(scenarios: list[dict]) -> dict:
+    """
+    Selects the best battery size based on marginal payback of the battery add-on
+    and realistic self-sufficiency gain.
+    """
+    no_batt = scenarios[0]
+    best = no_batt
+    reason = "PV without battery offers the fastest payback for your current usage profile."
+
+    for sc in scenarios[1:]:
+        extra_capex = ((sc["capex_low_eur"] + sc["capex_high_eur"]) / 2.0) - (
+            (no_batt["capex_low_eur"] + no_batt["capex_high_eur"]) / 2.0
+        )
+        extra_savings = ((sc["savings_low_eur"] + sc["savings_high_eur"]) / 2.0) - (
+            (no_batt["savings_low_eur"] + no_batt["savings_high_eur"]) / 2.0
+        )
+        marginal_payback = (extra_capex / extra_savings) if extra_savings > 0 else 99.0
+
+        if marginal_payback <= 13.5 and sc["self_sufficiency_pct"] > best["self_sufficiency_pct"] + 4.0:
+            best = sc
+            reason = (
+                f"A {sc['battery_kwh']} kWh battery lifts self-sufficiency to "
+                f"{sc['self_sufficiency_pct']}% while paying back its extra cost in ~{marginal_payback:.1f} years."
+            )
+
+    return {
+        "recommended_battery_kwh": best["battery_kwh"],
+        "reason": reason,
+        "scenario": best,
+    }
+
+
+def run_feasibility_study(
+    postal_code: str,
+    roof_size_key: str | None = "medium",
+    custom_roof_area_m2: float | None = None,
+    roof_type: str = "slanted",
+    direction: str = "south",
+    panel_tier: str = "all_black",
+    usage_mode: str = "kwh",
+    annual_kwh: float | None = 3800.0,
+    monthly_bill_eur: float | None = None,
+    custom_grid_price_ct: float | None = None,
+    monthly_grundpreis_eur: float = 12.50,
+    daytime_home: bool = False,
+    has_ev: bool = False,
+    has_heat_pump: bool = False,
+) -> dict:
+    # 1. Location & electricity price resolution
+    loc = resolve_location(postal_code)
+    state_grid_low, state_grid_high = get_state_grid_band(loc["state"])
+
+    if custom_grid_price_ct is not None and custom_grid_price_ct > 0:
+        grid_low = grid_high = round(custom_grid_price_ct / 100.0, 4)
+        grid_source = "user_contract"
+    else:
+        grid_low, grid_high = state_grid_low, state_grid_high
+        grid_source = "state_benchmark"
+
+    mid_grid_price = (grid_low + grid_high) / 2.0
+
+    # 2. Estimate base annual kWh from monthly bill after subtracting fixed Grundpreis
+    if usage_mode == "bill":
+        if monthly_bill_eur is None or monthly_bill_eur <= monthly_grundpreis_eur:
+            raise ValueError(
+                f"Monthly bill must exceed the fixed base fee (€{monthly_grundpreis_eur:.2f}/mo)."
+            )
+        variable_monthly_eur = monthly_bill_eur - monthly_grundpreis_eur
+        base_annual_kwh = (variable_monthly_eur * 12.0) / mid_grid_price
+    else:
+        if annual_kwh is None or annual_kwh <= 0:
+            raise ValueError("Annual electricity consumption (kWh) must be greater than 0.")
+        base_annual_kwh = float(annual_kwh)
+
+    # 3. Roof & PV sizing
+    roof = size_roof_system(
+        roof_size_key=roof_size_key,
+        custom_roof_area_m2=custom_roof_area_m2,
+        roof_type=roof_type,
+        panel_tier=panel_tier,
+    )
+    unit_pv = fetch_unit_pv_profile(loc["lat"], loc["lon"], roof_type, direction)
+    pv_kw = unit_pv * roof["system_kwp"]
+
+    # 4. BDEW h0_dyn hourly load profile
+    load_kw = build_hourly_load(
+        annual_kwh=base_annual_kwh,
+        year=2023,
+        daytime_home=daytime_home,
+        has_ev=has_ev,
+        has_heat_pump=has_heat_pump,
+    )
+    total_annual_load_kwh = float(load_kw.sum())
+    annual_pv_yield_kwh = float(pv_kw.sum())
+
+    # 5. Evaluate 0 / 5 / 10 / 15 kWh battery scenarios
+    eeg_rate = calculate_eeg_rate(roof["system_kwp"])
+    scenarios = []
+    hourly_by_batt = {}
+
+    for batt_kwh in BATTERY_PRICES_EUR:
+        energy, hourly_arrays = simulate_energy_flow(pv_kw, load_kw, battery_kwh=float(batt_kwh))
+        hourly_by_batt[float(batt_kwh)] = hourly_arrays
+        evaluated = evaluate_scenario(
+            energy=energy,
+            pv_cost_low=roof["pv_cost_low_eur"],
+            pv_cost_high=roof["pv_cost_high_eur"],
+            grid_price_low=grid_low,
+            grid_price_high=grid_high,
+            eeg_rate=eeg_rate,
+        )
+        scenarios.append(evaluated)
+
+    recommendation = recommend_battery_size(scenarios)
+    rec_batt = float(recommendation["recommended_battery_kwh"])
+    rec_hourly = hourly_by_batt[rec_batt]
+
+    # 6. Build monthly balance & Summer vs. Winter 24h profile DataFrames for visuals
+    idx = pd.date_range("2023-01-01", periods=8760, freq="1h")
+    hourly_df = pd.DataFrame(
+        {
+            "PV Generation (kW)": pv_kw,
+            "Household Load (kW)": load_kw,
+            "Self-Used Solar (kWh)": rec_hourly["direct"] + rec_hourly["batt_dis"],
+            "Grid Export (kWh)": rec_hourly["export"],
+            "Grid Import (kWh)": rec_hourly["import"],
+            "Battery Charge (kWh)": rec_hourly["soc"],
+        },
+        index=idx,
+    )
+
+    month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    monthly_df = hourly_df.groupby(hourly_df.index.month)[
+        ["Self-Used Solar (kWh)", "Grid Export (kWh)", "Grid Import (kWh)"]
+    ].sum().round(0)
+    monthly_df.index = month_names
+
+    profile_cols = ["PV Generation (kW)", "Household Load (kW)"]
+    if rec_batt > 0:
+        profile_cols.append("Battery Charge (kWh)")
+
+    summer_hourly_df = (
+        hourly_df[hourly_df.index.month == 7]
+        .groupby(hourly_df[hourly_df.index.month == 7].index.hour)[profile_cols]
+        .mean()
+        .round(2)
+    )
+    summer_hourly_df.index.name = "Hour"
+
+    winter_hourly_df = (
+        hourly_df[hourly_df.index.month == 1]
+        .groupby(hourly_df[hourly_df.index.month == 1].index.hour)[profile_cols]
+        .mean()
+        .round(2)
+    )
+    winter_hourly_df.index.name = "Hour"
+
+    return {
+        "location": {
+            **loc,
+            "grid_price_low_eur": grid_low,
+            "grid_price_high_eur": grid_high,
+            "grid_price_source": grid_source,
+            "eeg_rate_ct": round(eeg_rate * 100.0, 2),
+        },
+        "roof": roof,
+        "consumption": {
+            "base_annual_kwh": round(base_annual_kwh),
+            "total_annual_load_kwh": round(total_annual_load_kwh),
+            "annual_pv_yield_kwh": round(annual_pv_yield_kwh),
+            "specific_yield_kwh_per_kwp": round(annual_pv_yield_kwh / roof["system_kwp"]),
+        },
+        "scenarios": scenarios,
+        "recommendation": recommendation,
+        "monthly_df": monthly_df,
+        "summer_hourly_df": summer_hourly_df,
+        "winter_hourly_df": winter_hourly_df,
+    }
