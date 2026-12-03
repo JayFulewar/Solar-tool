@@ -3,3 +3,4 @@ pgeocode
 pvlib
 pandas
 numpy
+oemof.demand
