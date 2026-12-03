@@ -117,67 +117,85 @@ try:
     )
 
     if not res["pvgis_available"]:
-        st.warning("PVGIS is currently not working or unreachable — solar yield data could not be retrieved.")
+        st.warning("PVGIS is currently not working or unreachable — solar yield and savings estimates are unavailable.")
 
     st.info(res["recommendation_reason"])
 
+    yield_dependent_ok = res["pvgis_available"]
+
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("System Size", f"{res['system_size_kwp']} kWp", f"{res['panel_count']} panels")
-    c2.metric("Battery", f"{res['selected_battery_kwh']} kWh", f"Self-sufficiency: {res['self_sufficiency_pct']}%")
+    c2.metric(
+        "Battery",
+        f"{res['selected_battery_kwh']} kWh",
+        f"Self-sufficiency: {res['self_sufficiency_pct']}%" if yield_dependent_ok else "N/A",
+    )
     c3.metric("Turnkey Cost", f"€{res['turnkey_cost_eur'][0]:,} – €{res['turnkey_cost_eur'][1]:,}")
-    c4.metric("Payback", f"{res['payback_years'][0]} – {res['payback_years'][1]} yrs", f"{res['annual_yield_kwh']:,} kWh/yr")
+    c4.metric(
+        "Payback",
+        f"{res['payback_years'][0]} – {res['payback_years'][1]} yrs" if yield_dependent_ok else "N/A",
+        f"{res['annual_yield_kwh']:,} kWh/yr" if yield_dependent_ok else "No PVGIS yield",
+    )
 
     p1, p2 = st.columns(2)
-    p1.metric("Annual Savings", f"€{res['annual_savings_eur'][0]:,} – €{res['annual_savings_eur'][1]:,} / yr")
-    p2.metric("20-Year Profit", f"€{res['profit_20yr_eur'][0]:,} – €{res['profit_20yr_eur'][1]:,}")
-
-    st.divider()
-    st.subheader("3. Visual Energy & Economics Breakdown")
-
-    g1, g2 = st.columns(2)
-
-    with g1:
-        st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
-        monthly_chart_df = res["monthly_summary"][
-            ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"]
-        ]
-        st.bar_chart(monthly_chart_df, height=300)
-
-    with g2:
-        st.markdown("**Battery Sizing Comparison (Midpoint Estimates)**")
-        batt_rows = []
-        for b_kwh, opt in res["all_battery_options"].items():
-            batt_rows.append(
-                {
-                    "Battery (kWh)": f"{b_kwh} kWh",
-                    "Self-Sufficiency (%)": opt["self_sufficiency_pct"],
-                    "Payback Midpoint (yrs)": round(sum(opt["payback_years"]) / 2.0, 1),
-                    "20-Yr Profit Midpoint (€)": round(sum(opt["profit_20yr_eur"]) / 2.0),
-                }
-            )
-        batt_df = pd.DataFrame(batt_rows).set_index("Battery (kWh)")
-        st.bar_chart(batt_df[["Self-Sufficiency (%)", "Payback Midpoint (yrs)"]], height=300)
-        st.dataframe(batt_df, use_container_width=True)
-
-    st.markdown("**Representative 7-Day Hourly Profile**")
-    season_choice = st.radio(
-        "Select sample week",
-        options=["Summer Week (Mid-June)", "Winter Week (Mid-January)"],
-        horizontal=True,
+    p1.metric(
+        "Annual Savings",
+        f"€{res['annual_savings_eur'][0]:,} – €{res['annual_savings_eur'][1]:,} / yr" if yield_dependent_ok else "N/A",
     )
-    start_hr = 3960 if season_choice.startswith("Summer") else 312
-    end_hr = start_hr + 168
-    timestamps = pd.date_range("2023-01-01", periods=8760, freq="h")[start_hr:end_hr]
-
-    hourly_df = pd.DataFrame(
-        {
-            "PV Output (kW)": res["hourly_pv_kw"][start_hr:end_hr],
-            "Household Load (kW)": res["hourly_load_kw"][start_hr:end_hr],
-            "Battery Stored (kWh)": res["hourly_soc_kwh"][start_hr:end_hr],
-        },
-        index=timestamps,
+    p2.metric(
+        "20-Year Profit",
+        f"€{res['profit_20yr_eur'][0]:,} – €{res['profit_20yr_eur'][1]:,}" if yield_dependent_ok else "N/A",
     )
-    st.line_chart(hourly_df, height=300)
+
+    if yield_dependent_ok:
+        st.divider()
+        st.subheader("3. Visual Energy & Economics Breakdown")
+
+        g1, g2 = st.columns(2)
+
+        with g1:
+            st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
+            monthly_chart_df = res["monthly_summary"][
+                ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"]
+            ]
+            st.bar_chart(monthly_chart_df, height=300)
+
+        with g2:
+            st.markdown("**Battery Sizing Comparison (Midpoint Estimates)**")
+            batt_rows = []
+            for b_kwh, opt in res["all_battery_options"].items():
+                batt_rows.append(
+                    {
+                        "Battery (kWh)": f"{b_kwh} kWh",
+                        "Self-Sufficiency (%)": opt["self_sufficiency_pct"],
+                        "Payback Midpoint (yrs)": round(sum(opt["payback_years"]) / 2.0, 1),
+                        "20-Yr Profit Midpoint (€)": round(sum(opt["profit_20yr_eur"]) / 2.0),
+                    }
+                )
+            batt_df = pd.DataFrame(batt_rows).set_index("Battery (kWh)")
+            st.bar_chart(batt_df[["Self-Sufficiency (%)", "Payback Midpoint (yrs)"]], height=300)
+            st.dataframe(batt_df, use_container_width=True)
+
+        st.markdown("**Representative 7-Day Hourly Profile**")
+        season_choice = st.radio(
+            "Select sample week",
+            options=["Summer Week (Mid-June)", "Winter Week (Mid-January)"],
+            horizontal=True,
+        )
+        # Mid-June: June 15 = day 165 -> hour 3960; Mid-January: Jan 15 = day 14 -> hour 336
+        start_hr = 3960 if season_choice.startswith("Summer") else 336
+        end_hr = start_hr + 168
+        timestamps = pd.date_range("2023-01-01", periods=8760, freq="h")[start_hr:end_hr]
+
+        hourly_df = pd.DataFrame(
+            {
+                "PV Output (kW)": res["hourly_pv_kw"][start_hr:end_hr],
+                "Household Load (kW)": res["hourly_load_kw"][start_hr:end_hr],
+                "Battery Stored (kWh)": res["hourly_soc_kwh"][start_hr:end_hr],
+            },
+            index=timestamps,
+        )
+        st.line_chart(hourly_df, height=300)
 
     with st.expander("Key Engineering & Economic Assumptions"):
         assump = res["assumptions"]
