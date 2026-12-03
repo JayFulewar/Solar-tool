@@ -90,11 +90,18 @@ def resolve_location(postal_code: str, country: str = "DE") -> dict:
     loc = nomi.query_postal_code(str(postal_code).strip())
     if pd.isna(loc.latitude) or pd.isna(loc.longitude):
         raise ValueError(f"Could not resolve postal code '{postal_code}' in '{country}'.")
+
+    raw_place = "" if pd.isna(loc.place_name) else str(loc.place_name)
+    place_clean = raw_place.split(",")[0].strip() or str(postal_code).strip()
+
+    raw_state = "" if pd.isna(loc.state_name) else str(loc.state_name).strip()
+    state_clean = raw_state if raw_state else "Germany"
+
     return {
         "postal_code": str(postal_code).strip(),
         "country": country.upper(),
-        "place": str(loc.place_name),
-        "state": str(loc.state_name),
+        "place": place_clean,
+        "state": state_clean,
         "lat": float(loc.latitude),
         "lon": float(loc.longitude),
     }
@@ -102,6 +109,9 @@ def resolve_location(postal_code: str, country: str = "DE") -> dict:
 
 def get_state_grid_band(state_name: str) -> tuple[float, float]:
     """Matches German state name (including common English/ASCII spellings) to price band."""
+    if not state_name or state_name.strip().lower() in {"nan", "none", "germany"}:
+        return DEFAULT_GRID_PRICE_BAND_EUR
+
     if state_name in STATE_GRID_PRICE_BAND_EUR:
         return STATE_GRID_PRICE_BAND_EUR[state_name]
 
@@ -165,28 +175,47 @@ def size_roof_system(
 
 
 def calculate_eeg_rate(system_kwp: float) -> float:
-    """Blended statutory German EEG partial feed-in rate (EUR/kWh)."""
-    if system_kwp <= 10.0:
+    """Blended statutory German EEG partial feed-in rate (EUR/kWh) up to 40 kWp."""
+    effective_kwp = min(system_kwp, 40.0)
+    if effective_kwp <= 10.0:
         return EEG_RATE_UP_TO_10KWP
     tier1_kwp = 10.0
-    tier2_kwp = min(system_kwp, 40.0) - 10.0
-    blended = ((tier1_kwp * EEG_RATE_UP_TO_10KWP) + (tier2_kwp * EEG_RATE_10_TO_40KWP)) / min(
-        system_kwp, 40.0
-    )
+    tier2_kwp = effective_kwp - 10.0
+    blended = ((tier1_kwp * EEG_RATE_UP_TO_10KWP) + (tier2_kwp * EEG_RATE_10_TO_40KWP)) / effective_kwp
     return round(blended, 5)
 
 
 # ==============================================================================
-# 3. CACHED PVGIS 8,760-HOUR SOLAR YIELD (1 kWp REFERENCE, NO SYNTHETIC DATA)
+# 3. CACHED PVGIS 8,760-HOUR SOLAR YIELD (1 kWp REFERENCE, EUROPE/BERLIN TIME)
 # ==============================================================================
+
+def _align_pvgis_to_local_year(series: pd.Series, year: int = 2023) -> np.ndarray:
+    """
+    Converts a PVGIS UTC hourly Series to Europe/Berlin local time and maps it onto
+    an 8,760-hour local clock index (Jan 1 00:00 .. Dec 31 23:00) so solar generation
+    aligns with local German household demand curves.
+    """
+    local_index = pd.date_range(f"{year}-01-01 00:00", periods=8760, freq="1h", tz="Europe/Berlin")
+    s = series.copy()
+
+    if isinstance(s.index, pd.DatetimeIndex):
+        if s.index.tz is None:
+            s.index = s.index.tz_localize("UTC")
+        s_berlin = s.tz_convert("Europe/Berlin")
+        # Reindex onto local_index via nearest/exact timestamp alignment; fill any DST edge gap
+        aligned = s_berlin.reindex(local_index).interpolate(method="time").bfill().ffill()
+        return aligned.to_numpy(dtype=float)[:8760]
+
+    return s.to_numpy(dtype=float)[:8760]
+
 
 def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str) -> np.ndarray:
     """
     Returns an 8,760-element numpy array of hourly AC output (kW per 1 kWp installed)
-    from the EU PVGIS API. Caches results on disk by rounded coordinates + orientation.
+    in Europe/Berlin local clock time from EU PVGIS. Caches results on disk.
     Raises RuntimeError if PVGIS cannot be reached.
     """
-    cache_key = f"{round(lat, 2)}_{round(lon, 2)}_{roof_type}_{direction}"
+    cache_key = f"berlin_v1_{round(lat, 2)}_{round(lon, 2)}_{roof_type}_{direction}"
     cache_hash = hashlib.md5(cache_key.encode()).hexdigest()[:12]
     cache_file = CACHE_DIR / f"pv_{cache_hash}.npy"
 
@@ -219,8 +248,8 @@ def fetch_unit_pv_profile(lat: float, lon: float, roof_type: str, direction: str
                 loss=10.0,
                 components=False,
             )
-            kw = (data["P"].values[:8760]) / 1000.0
-            hourly_curves.append(kw)
+            kw_series = data["P"] / 1000.0
+            hourly_curves.append(_align_pvgis_to_local_year(kw_series, year=2023))
 
         profile = np.mean(hourly_curves, axis=0)
         np.save(cache_file, profile)
@@ -244,13 +273,12 @@ def build_hourly_load(
     has_heat_pump: bool = False,
 ) -> np.ndarray:
     """
-    Generates an 8,760-hour German residential demand curve (kWh/h) using the official
-    BDEW dynamic household profile (h0_dyn) plus empirical EV and heat pump load blocks.
+    Generates an 8,760-hour German residential demand curve (kWh/h) in local time
+    using the BDEW dynamic household profile (h0_dyn) plus EV and heat pump load blocks.
     """
     e_slp = bdew.ElecSlp(year=year)
     slp_15min = e_slp.get_scaled_profiles({"h0_dyn": float(annual_kwh)})["h0_dyn"]
 
-    # Resample 15-min BDEW intervals to 1-hour steps (8,760 hours)
     hourly_series = slp_15min.resample("1h").sum()
     if len(hourly_series) == 8784:
         feb29 = (hourly_series.index.month == 2) & (hourly_series.index.day == 29)
@@ -268,7 +296,7 @@ def build_hourly_load(
 
     hour_of_day = np.arange(8760) % 24
 
-    # Add EV home charging (+2,800 kWh/yr) in realistic charging windows
+    # Add EV home charging (+2,800 kWh/yr) in realistic local charging windows
     if has_ev:
         if daytime_home:
             ev_mask = np.where((hour_of_day >= 11) & (hour_of_day <= 15), 1.0, 0.0)
@@ -284,7 +312,6 @@ def build_hourly_load(
         month_index = pd.date_range(f"{year}-01-01", periods=8760, freq="1h").month.to_numpy() - 1
         seasonal_weight = monthly_hp_weights[month_index]
 
-        # Slight daytime boost when heat pump raises hot water / buffer tank temperatures
         daily_weight = np.where((hour_of_day >= 10) & (hour_of_day <= 16), 1.35, 0.85)
         hp_shape = seasonal_weight * daily_weight
         load_kw += hp_shape * (3500.0 / hp_shape.sum())
@@ -302,8 +329,6 @@ def simulate_energy_flow(
     - Usable SoC window: 10% to 95% (85% usable capacity)
     - Max C-rate: 0.5C charge/discharge
     - One-way charge/discharge efficiency: 96% (~92.2% round-trip)
-
-    Returns (summary_metrics_dict, hourly_arrays_dict).
     """
     usable_cap = battery_kwh * 0.85
     max_power_kw = battery_kwh * 0.50
@@ -405,7 +430,6 @@ def evaluate_scenario(
     payback_low = round(capex_low / savings_high, 1) if savings_high > 0 else 99.0
     payback_high = round(capex_high / savings_low, 1) if savings_low > 0 else 99.0
 
-    # Conservative 20-year net gain accounting for minor inverter/O&M allowance
     om_20yr = 1500.0 if batt_kwh == 0 else 2000.0
     profit_20yr_low = round((savings_low * 20.0) - capex_high - om_20yr)
     profit_20yr_high = round((savings_high * 20.0) - capex_low - om_20yr)
@@ -426,28 +450,31 @@ def evaluate_scenario(
 
 def recommend_battery_size(scenarios: list[dict]) -> dict:
     """
-    Selects the best battery size based on marginal payback of the battery add-on
-    and realistic self-sufficiency gain.
+    Evaluates each incremental battery step (0 -> 5 -> 10 -> 15 kWh) against the
+    immediately preceding option so step-up cost is compared against step-up value.
     """
-    no_batt = scenarios[0]
-    best = no_batt
+    best = scenarios[0]
     reason = "PV without battery offers the fastest payback for your current usage profile."
 
-    for sc in scenarios[1:]:
-        extra_capex = ((sc["capex_low_eur"] + sc["capex_high_eur"]) / 2.0) - (
-            (no_batt["capex_low_eur"] + no_batt["capex_high_eur"]) / 2.0
+    for prev_sc, curr_sc in zip(scenarios[:-1], scenarios[1:]):
+        step_capex = ((curr_sc["capex_low_eur"] + curr_sc["capex_high_eur"]) / 2.0) - (
+            (prev_sc["capex_low_eur"] + prev_sc["capex_high_eur"]) / 2.0
         )
-        extra_savings = ((sc["savings_low_eur"] + sc["savings_high_eur"]) / 2.0) - (
-            (no_batt["savings_low_eur"] + no_batt["savings_high_eur"]) / 2.0
+        step_savings = ((curr_sc["savings_low_eur"] + curr_sc["savings_high_eur"]) / 2.0) - (
+            (prev_sc["savings_low_eur"] + prev_sc["savings_high_eur"]) / 2.0
         )
-        marginal_payback = (extra_capex / extra_savings) if extra_savings > 0 else 99.0
+        step_payback = (step_capex / step_savings) if step_savings > 0 else 99.0
+        step_gain_pct = curr_sc["self_sufficiency_pct"] - prev_sc["self_sufficiency_pct"]
 
-        if marginal_payback <= 13.5 and sc["self_sufficiency_pct"] > best["self_sufficiency_pct"] + 4.0:
-            best = sc
+        if step_payback <= 13.5 and step_gain_pct >= 4.0:
+            best = curr_sc
             reason = (
-                f"A {sc['battery_kwh']} kWh battery lifts self-sufficiency to "
-                f"{sc['self_sufficiency_pct']}% while paying back its extra cost in ~{marginal_payback:.1f} years."
+                f"A {curr_sc['battery_kwh']} kWh battery lifts self-sufficiency to "
+                f"{curr_sc['self_sufficiency_pct']}% (+{step_gain_pct:.1f} pp over {prev_sc['battery_kwh']} kWh) "
+                f"with an incremental step payback of ~{step_payback:.1f} years."
             )
+        else:
+            break
 
     return {
         "recommended_battery_kwh": best["battery_kwh"],
@@ -541,7 +568,7 @@ def run_feasibility_study(
     rec_batt = float(recommendation["recommended_battery_kwh"])
     rec_hourly = hourly_by_batt[rec_batt]
 
-    # 6. Build monthly balance & Summer vs. Winter 24h profile DataFrames for visuals
+    # 6. Build monthly balance & separate power (kW) vs. stored charge (kWh) 24h profiles
     idx = pd.date_range("2023-01-01", periods=8760, freq="1h")
     hourly_df = pd.DataFrame(
         {
@@ -561,25 +588,39 @@ def run_feasibility_study(
     ].sum().round(0)
     monthly_df.index = month_names
 
-    profile_cols = ["PV Generation (kW)", "Household Load (kW)"]
-    if rec_batt > 0:
-        profile_cols.append("Battery Charge (kWh)")
+    power_cols = ["PV Generation (kW)", "Household Load (kW)"]
 
-    summer_hourly_df = (
+    summer_power_df = (
         hourly_df[hourly_df.index.month == 7]
-        .groupby(hourly_df[hourly_df.index.month == 7].index.hour)[profile_cols]
+        .groupby(hourly_df[hourly_df.index.month == 7].index.hour)[power_cols]
         .mean()
         .round(2)
     )
-    summer_hourly_df.index.name = "Hour"
+    summer_power_df.index.name = "Hour"
 
-    winter_hourly_df = (
+    winter_power_df = (
         hourly_df[hourly_df.index.month == 1]
-        .groupby(hourly_df[hourly_df.index.month == 1].index.hour)[profile_cols]
+        .groupby(hourly_df[hourly_df.index.month == 1].index.hour)[power_cols]
         .mean()
         .round(2)
     )
-    winter_hourly_df.index.name = "Hour"
+    winter_power_df.index.name = "Hour"
+
+    summer_soc_df = (
+        hourly_df[hourly_df.index.month == 7]
+        .groupby(hourly_df[hourly_df.index.month == 7].index.hour)[["Battery Charge (kWh)"]]
+        .mean()
+        .round(2)
+    )
+    summer_soc_df.index.name = "Hour"
+
+    winter_soc_df = (
+        hourly_df[hourly_df.index.month == 1]
+        .groupby(hourly_df[hourly_df.index.month == 1].index.hour)[["Battery Charge (kWh)"]]
+        .mean()
+        .round(2)
+    )
+    winter_soc_df.index.name = "Hour"
 
     return {
         "location": {
@@ -591,6 +632,7 @@ def run_feasibility_study(
         },
         "roof": roof,
         "consumption": {
+            "usage_mode": usage_mode,
             "base_annual_kwh": round(base_annual_kwh),
             "total_annual_load_kwh": round(total_annual_load_kwh),
             "annual_pv_yield_kwh": round(annual_pv_yield_kwh),
@@ -599,6 +641,8 @@ def run_feasibility_study(
         "scenarios": scenarios,
         "recommendation": recommendation,
         "monthly_df": monthly_df,
-        "summer_hourly_df": summer_hourly_df,
-        "winter_hourly_df": winter_hourly_df,
+        "summer_power_df": summer_power_df,
+        "winter_power_df": winter_power_df,
+        "summer_soc_df": summer_soc_df,
+        "winter_soc_df": winter_soc_df,
     }
