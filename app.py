@@ -9,36 +9,29 @@ st.title("☀️ Solar & Battery Check for Your Home")
 MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 LOAD_PROFILES = {
-    "standard_away": {
-        "label": "Standard (Away during day)",
+    "standard": {
+        "label": "Standard",
         "daytime_home": False,
         "has_ev": False,
         "has_heat_pump": False,
         "default_kwh": 3500.0,
     },
-    "daytime_home": {
-        "label": "Daytime home presence",
-        "daytime_home": True,
-        "has_ev": False,
-        "has_heat_pump": False,
-        "default_kwh": 3800.0,
-    },
-    "ev_charging": {
-        "label": "EV charging load",
-        "daytime_home": False,
-        "has_ev": True,
-        "has_heat_pump": False,
-        "default_kwh": 6300.0,
-    },
-    "heat_pump": {
-        "label": "Heat pump load",
+    "with_heating": {
+        "label": "With Heating",
         "daytime_home": False,
         "has_ev": False,
         "has_heat_pump": True,
         "default_kwh": 7000.0,
     },
-    "ev_and_hp": {
-        "label": "EV + Heat pump load",
+    "with_ev": {
+        "label": "With EV",
+        "daytime_home": False,
+        "has_ev": True,
+        "has_heat_pump": False,
+        "default_kwh": 6300.0,
+    },
+    "heating_and_ev": {
+        "label": "With Heating & EV",
         "daytime_home": True,
         "has_ev": True,
         "has_heat_pump": True,
@@ -47,9 +40,9 @@ LOAD_PROFILES = {
 }
 
 if "load_profile_key" not in st.session_state:
-    st.session_state["load_profile_key"] = "standard_away"
+    st.session_state["load_profile_key"] = "standard"
 if "annual_kwh" not in st.session_state:
-    st.session_state["annual_kwh"] = LOAD_PROFILES["standard_away"]["default_kwh"]
+    st.session_state["annual_kwh"] = LOAD_PROFILES["standard"]["default_kwh"]
 if "manual_roof_area_m2" not in st.session_state:
     st.session_state["manual_roof_area_m2"] = ROOF_PRESETS_M2["standard"]
 
@@ -422,7 +415,7 @@ try:
         assump = res["assumptions"]
         st.markdown(
             f"""
-- **Load profile:** BDEW H0-style seasonal (`winter` / `transition` / `summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights normalized to your annual kWh, plus optional EV and heat-pump loads
+- **Load profile:** BDEW H0-style seasonal (`winter` / `transition` / `summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights normalized to your annual kWh, plus optional electric heating and EV loads
 - **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
 - **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
 - **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve (conservative bound)
