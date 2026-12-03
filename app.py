@@ -377,4 +377,10 @@ try:
 - **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
 - **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
 - **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve (conservative bound)
-- **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct
+- **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
+- **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp (EEG 2023 surplus rates, 1 Aug – 31 Dec 2026)
+            """
+        )
+
+except Exception as exc:
+    st.error(f"Error: {exc}")
