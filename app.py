@@ -1,8 +1,39 @@
+import pandas as pd
 import streamlit as st
 from engine import PANEL_TIERS, run_feasibility_configurator
 
 st.set_page_config(page_title="Solar Check", page_icon="☀️", layout="wide")
 st.title("☀️ Solar & Battery Check for Your Home")
+
+
+@st.cache_data(show_spinner=False)
+def cached_run_configurator(
+    postal_code: str,
+    roof_type: str,
+    direction: str,
+    roof_preset: str,
+    monthly_bill_eur: float,
+    daytime_home: bool,
+    has_ev: bool,
+    has_heat_pump: bool,
+    panel_tier: str,
+    battery_kwh: int | None,
+    old_fuse_box: bool,
+) -> dict:
+    return run_feasibility_configurator(
+        postal_code=postal_code,
+        roof_type=roof_type,
+        direction=direction,
+        roof_preset=roof_preset,
+        monthly_bill_eur=monthly_bill_eur,
+        daytime_home=daytime_home,
+        has_ev=has_ev,
+        has_heat_pump=has_heat_pump,
+        panel_tier=panel_tier,
+        battery_kwh=battery_kwh,
+        old_fuse_box=old_fuse_box,
+    )
+
 
 with st.sidebar:
     st.header("1. Home & Usage")
@@ -57,12 +88,14 @@ with col1:
 
 with col2:
     auto_batt = st.checkbox("Use automatic battery recommendation", value=True)
-    battery_input = None if auto_batt else st.radio(
-        "Battery size (kWh)", options=[0, 5, 10, 15], index=2, horizontal=True
+    battery_input = (
+        None
+        if auto_batt
+        else st.radio("Battery size (kWh)", options=[0, 5, 10, 15], index=2, horizontal=True)
     )
 
 try:
-    res = run_feasibility_configurator(
+    res = cached_run_configurator(
         postal_code=postal_code,
         roof_type=roof_type,
         direction=direction,
@@ -78,6 +111,14 @@ try:
 
     st.divider()
     st.subheader(f"Results — {res['location']}")
+    st.caption(
+        f"Data source: {res['yield_source']} | State grid tariff band: "
+        f"{res['state_grid_price_ct_kwh'][0]}–{res['state_grid_price_ct_kwh'][1]} ct/kWh"
+    )
+
+    if not res["pvgis_available"]:
+        st.warning("PVGIS is currently not working or unreachable — solar yield data could not be retrieved.")
+
     st.info(res["recommendation_reason"])
 
     c1, c2, c3, c4 = st.columns(4)
@@ -89,6 +130,66 @@ try:
     p1, p2 = st.columns(2)
     p1.metric("Annual Savings", f"€{res['annual_savings_eur'][0]:,} – €{res['annual_savings_eur'][1]:,} / yr")
     p2.metric("20-Year Profit", f"€{res['profit_20yr_eur'][0]:,} – €{res['profit_20yr_eur'][1]:,}")
+
+    st.divider()
+    st.subheader("3. Visual Energy & Economics Breakdown")
+
+    g1, g2 = st.columns(2)
+
+    with g1:
+        st.markdown("**Monthly PV Yield vs. Household Load & Self-Use (kWh)**")
+        monthly_chart_df = res["monthly_summary"][
+            ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"]
+        ]
+        st.bar_chart(monthly_chart_df, height=300)
+
+    with g2:
+        st.markdown("**Battery Sizing Comparison (Midpoint Estimates)**")
+        batt_rows = []
+        for b_kwh, opt in res["all_battery_options"].items():
+            batt_rows.append(
+                {
+                    "Battery (kWh)": f"{b_kwh} kWh",
+                    "Self-Sufficiency (%)": opt["self_sufficiency_pct"],
+                    "Payback Midpoint (yrs)": round(sum(opt["payback_years"]) / 2.0, 1),
+                    "20-Yr Profit Midpoint (€)": round(sum(opt["profit_20yr_eur"]) / 2.0),
+                }
+            )
+        batt_df = pd.DataFrame(batt_rows).set_index("Battery (kWh)")
+        st.bar_chart(batt_df[["Self-Sufficiency (%)", "Payback Midpoint (yrs)"]], height=300)
+        st.dataframe(batt_df, use_container_width=True)
+
+    st.markdown("**Representative 7-Day Hourly Profile**")
+    season_choice = st.radio(
+        "Select sample week",
+        options=["Summer Week (Mid-June)", "Winter Week (Mid-January)"],
+        horizontal=True,
+    )
+    start_hr = 3960 if season_choice.startswith("Summer") else 312
+    end_hr = start_hr + 168
+    timestamps = pd.date_range("2023-01-01", periods=8760, freq="h")[start_hr:end_hr]
+
+    hourly_df = pd.DataFrame(
+        {
+            "PV Output (kW)": res["hourly_pv_kw"][start_hr:end_hr],
+            "Household Load (kW)": res["hourly_load_kw"][start_hr:end_hr],
+            "Battery Stored (kWh)": res["hourly_soc_kwh"][start_hr:end_hr],
+        },
+        index=timestamps,
+    )
+    st.line_chart(hourly_df, height=300)
+
+    with st.expander("Key Engineering & Economic Assumptions"):
+        assump = res["assumptions"]
+        st.markdown(
+            f"""
+            - **Packing factors:** {int(assump['pack_factor_slanted']*100)}% (slanted roof), {int(assump['pack_factor_flat']*100)}% (flat roof)
+            - **PV system losses:** 10.0% in PVGIS; annual degradation: {assump['pv_annual_degradation']*100:.1f}%/yr over {assump['analysis_years']} years
+            - **Battery dispatch:** {int(assump['usable_dod']*100)}% usable DoD, {assump['max_c_rate']}C max power, {assump['charge_eff']*100:.0f}% charge / {assump['discharge_eff']*100:.0f}% discharge efficiency, €{assump['battery_reserve_eur_per_kwh']:.0f}/kWh mid-life reserve
+            - **Annual O&M:** {assump['annual_om_pct_min']*100:.1f}%–{assump['annual_om_pct_max']*100:.1f}% of PV capex per year
+            - **Feed-in tariff:** 7.70 ct/kWh up to 10 kWp and 6.66 ct/kWh pro-rata for 10–40 kWp
+            """
+        )
 
 except Exception as exc:
     st.error(f"Error: {exc}")
