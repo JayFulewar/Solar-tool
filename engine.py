@@ -25,7 +25,7 @@ PART_A_CONSTANTS = {
     "local_timezone": "Europe/Berlin",
     "mounting_place": "building",      # Roof-mounted cooling (warmer than free-standing)
     "system_loss_pct": 14.0,           # Inverter, wiring, mismatch, soiling, snow (%)
-    "panel_wp": 440,                   # Default standard crystalline silicon module (Wp)
+    "panel_wp": 440,                   # Standard crystalline silicon module (Wp)
     "panel_area_m2": 2.00,             # Physical footprint per module (m²)
     "pack_factor_slanted": 0.80,       # 80% usable roof area (edges, chimneys, skylights)
     "pack_factor_flat": 0.68,          # 68% usable roof area (parapet shadows, walkways, vents)
@@ -182,6 +182,13 @@ def size_pv_system(
     }
 
 
+def _last_sunday_of_march(year: int) -> pd.Timestamp:
+    """Returns the date of the EU spring DST transition (last Sunday in March)."""
+    march_31 = pd.Timestamp(f"{year}-03-31")
+    offset = (march_31.weekday() + 1) % 7
+    return march_31 - pd.Timedelta(days=offset)
+
+
 def _split_to_10x8760(
     series_kw: pd.Series,
     start_year: int,
@@ -198,6 +205,7 @@ def _split_to_10x8760(
     if s.isna().any():
         raise ValueError("PVGIS returned missing (NaN) hourly values.")
 
+    # Average repeated autumn DST fallback hour (02:00)
     s = s.groupby(level=0).mean()
 
     yearly_arrays = []
@@ -206,6 +214,13 @@ def _split_to_10x8760(
         full_grid = full_grid[~((full_grid.month == 2) & (full_grid.day == 29))]
 
         yr_series = s.reindex(full_grid, fill_value=0.0)
+
+        # Explicitly enforce 0.0 kW on the skipped spring DST 02:00 hour
+        dst_spring_day = _last_sunday_of_march(yr)
+        skipped_ts = dst_spring_day + pd.Timedelta(hours=2)
+        if skipped_ts in yr_series.index:
+            yr_series.loc[skipped_ts] = 0.0
+
         values = np.clip(yr_series.to_numpy(dtype=float), 0.0, None)
         if len(values) != 8760:
             raise ValueError(f"Expected 8,760 hours for year {yr}, got {len(values)}.")
@@ -373,6 +388,7 @@ PART_B_CONSTANTS = {
     "min_annual_kwh": 800.0,
     "max_annual_kwh": 30000.0,
     "baseload_share": 0.28,            # Constant always-on load (fridge, router, standby)
+    "workday_day_factor": 1.00,        # Workday daily multiplier
     "saturday_day_factor": 1.08,       # Saturday daily total relative to workday (+8%)
     "sunday_day_factor": 1.05,         # Sunday daily total relative to workday (+5%)
     "daily_variability_sigma": 0.15,   # Day-to-day active consumption spread (+/- 15%)
@@ -436,8 +452,9 @@ def _build_single_year_load(
     baseload_kw = (annual_meter_kwh * baseload_share) / 8760.0
     active_target_kwh = annual_meter_kwh * (1.0 - baseload_share)
 
+    # Normalize each 24h template to the workday daily sum before applying daily multipliers
     workday_sum = WORKDAY_24H.sum()
-    workday_scaled = WORKDAY_24H
+    workday_scaled = WORKDAY_24H * PART_B_CONSTANTS["workday_day_factor"]
     saturday_scaled = SATURDAY_24H * (workday_sum / SATURDAY_24H.sum()) * PART_B_CONSTANTS["saturday_day_factor"]
     sunday_scaled = SUNDAY_24H * (workday_sum / SUNDAY_24H.sum()) * PART_B_CONSTANTS["sunday_day_factor"]
 
@@ -535,12 +552,16 @@ PART_C_CONSTANTS = {
 }
 
 
-def _simulate_single_year_battery(
+def _run_hourly_dispatch(
     pv_kw: np.ndarray,
     load_kw: np.ndarray,
     capacity_kwh: float,
+    usable_dod: float = PART_C_CONSTANTS["usable_dod"],
+    c_rate_max: float = PART_C_CONSTANTS["c_rate_max"],
+    eta_chg: float = PART_C_CONSTANTS["charge_efficiency"],
+    eta_dis: float = PART_C_CONSTANTS["discharge_efficiency"],
 ) -> dict:
-    """Simulates 8,760 hourly energy routing steps for one weather year and battery size."""
+    """Shared 8,760-hour energy routing core with strict energy conservation verification."""
     if pv_kw.shape != (8760,) or load_kw.shape != (8760,):
         raise ValueError(f"Expected (8760,) arrays, got PV={pv_kw.shape}, Load={load_kw.shape}.")
 
@@ -567,10 +588,8 @@ def _simulate_single_year_battery(
             "equivalent_full_cycles": 0.0,
         }
 
-    usable_cap = capacity_kwh * PART_C_CONSTANTS["usable_dod"]
-    max_power = capacity_kwh * PART_C_CONSTANTS["c_rate_max"]
-    eta_chg = PART_C_CONSTANTS["charge_efficiency"]
-    eta_dis = PART_C_CONSTANTS["discharge_efficiency"]
+    usable_cap = capacity_kwh * usable_dod
+    max_power = capacity_kwh * c_rate_max
 
     stored = 0.0
     initial_stored = stored
@@ -647,6 +666,22 @@ def _simulate_single_year_battery(
     }
 
 
+def _simulate_single_year_battery(
+    pv_kw: np.ndarray,
+    load_kw: np.ndarray,
+    capacity_kwh: float,
+) -> dict:
+    """Simulates 8,760 hourly energy routing steps for one weather year and battery size."""
+    return _run_hourly_dispatch(pv_kw, load_kw, capacity_kwh)
+
+
+def _select_median_year_index(yearly_runs: list[dict]) -> int:
+    """Returns the index of the median weather year sorted by annual grid import."""
+    n_years = len(yearly_runs)
+    sorted_indices = sorted(range(n_years), key=lambda idx: yearly_runs[idx]["grid_import_kwh"])
+    return sorted_indices[(n_years - 1) // 2]
+
+
 def run_part_c(
     part_a_result: dict | None = None,
     part_b_result: dict | None = None,
@@ -654,7 +689,7 @@ def run_part_c(
     load_kw_10yr: np.ndarray | None = None,
     battery_sizes_kwh: tuple[float, ...] = PART_C_CONSTANTS["battery_sizes_kwh"],
 ) -> dict:
-    """Evaluates all battery sizes across 10 historical years and returns median annual energy flows."""
+    """Evaluates all battery sizes across 10 historical years and selects the median weather year."""
     if part_a_result is not None and part_b_result is not None:
         pv_arr = np.asarray(part_a_result["pv_kw_10yr"], dtype=float)
         load_arr = np.asarray(part_b_result["load_kw_10yr"], dtype=float)
@@ -671,6 +706,7 @@ def run_part_c(
         )
 
     n_years = pv_arr.shape[0]
+    start_yr = PART_A_CONSTANTS["pvgis_start_year"]
     results_by_capacity = {}
 
     for cap in battery_sizes_kwh:
@@ -680,12 +716,8 @@ def run_part_c(
             for yr_idx in range(n_years)
         ]
 
-        sorted_runs = sorted(yearly_runs, key=lambda r: r["grid_import_kwh"])
-        mid = n_years // 2
-        median_pairs = [sorted_runs[mid]] if n_years % 2 == 1 else [sorted_runs[mid - 1], sorted_runs[mid]]
-
-        def _mid_avg(key: str) -> float:
-            return float(np.mean([r[key] for r in median_pairs]))
+        median_idx = _select_median_year_index(yearly_runs)
+        med = yearly_runs[median_idx]
 
         all_imports = [r["grid_import_kwh"] for r in yearly_runs]
         all_autarkie = [r["self_sufficiency_pct"] for r in yearly_runs]
@@ -694,18 +726,20 @@ def run_part_c(
             "capacity_kwh": cap_val,
             "usable_capacity_kwh": round(cap_val * PART_C_CONSTANTS["usable_dod"], 2),
             "max_power_kw": round(cap_val * PART_C_CONSTANTS["c_rate_max"], 2),
-            "direct_self_use_kwh": round(_mid_avg("direct_self_use_kwh"), 1),
-            "battery_charged_bus_kwh": round(_mid_avg("battery_charged_bus_kwh"), 1),
-            "battery_discharged_bus_kwh": round(_mid_avg("battery_discharged_bus_kwh"), 1),
-            "battery_losses_kwh": round(_mid_avg("battery_losses_kwh"), 1),
-            "grid_export_kwh": round(_mid_avg("grid_export_kwh"), 1),
-            "grid_import_kwh": round(_mid_avg("grid_import_kwh"), 1),
+            "median_weather_year_index": median_idx,
+            "median_weather_year": start_yr + median_idx,
+            "direct_self_use_kwh": round(med["direct_self_use_kwh"], 1),
+            "battery_charged_bus_kwh": round(med["battery_charged_bus_kwh"], 1),
+            "battery_discharged_bus_kwh": round(med["battery_discharged_bus_kwh"], 1),
+            "battery_losses_kwh": round(med["battery_losses_kwh"], 1),
+            "grid_export_kwh": round(med["grid_export_kwh"], 1),
+            "grid_import_kwh": round(med["grid_import_kwh"], 1),
             "grid_import_range_kwh": (round(min(all_imports), 1), round(max(all_imports), 1)),
-            "median_self_sufficiency_pct": round(_mid_avg("self_sufficiency_pct"), 1),
-            "self_sufficiency_pct": round(_mid_avg("self_sufficiency_pct"), 1),
+            "median_self_sufficiency_pct": round(med["self_sufficiency_pct"], 1),
+            "self_sufficiency_pct": round(med["self_sufficiency_pct"], 1),
             "self_sufficiency_range_pct": (round(min(all_autarkie), 1), round(max(all_autarkie), 1)),
-            "self_consumption_pct": round(_mid_avg("self_consumption_pct"), 1),
-            "equivalent_full_cycles": round(_mid_avg("equivalent_full_cycles"), 1),
+            "self_consumption_pct": round(med["self_consumption_pct"], 1),
+            "equivalent_full_cycles": round(med["equivalent_full_cycles"], 1),
             "yearly_runs": yearly_runs,
         }
 
@@ -759,98 +793,38 @@ def compute_eeg_feed_in_tariff(system_size_kwp: float) -> float:
     return round(blended, 5)
 
 
-def _simulate_degraded_year_flows(
-    pv_kw: np.ndarray,
-    load_kw: np.ndarray,
-    capacity_kwh: float,
-    usable_dod: float = 0.85,
-    c_rate_max: float = 0.50,
-    eta_chg: float = 0.96,
-    eta_dis: float = 0.96,
-) -> tuple[float, float]:
-    """Returns annual (grid_import_kwh, grid_export_kwh) for a single year with degraded PV."""
-    if capacity_kwh <= 0.0:
-        grid_import = float(np.maximum(0.0, load_kw - pv_kw).sum())
-        grid_export = float(np.maximum(0.0, pv_kw - load_kw).sum())
-        return grid_import, grid_export
-
-    usable_cap = capacity_kwh * usable_dod
-    max_power = capacity_kwh * c_rate_max
-    stored = 0.0
-    total_export = 0.0
-    total_import = 0.0
-
-    for h in range(8760):
-        pv = float(pv_kw[h])
-        load = float(load_kw[h])
-
-        if pv >= load:
-            surplus = pv - load
-            headroom = usable_cap - stored
-            if headroom > 0.0 and surplus > 0.0:
-                max_in_bus = headroom / eta_chg
-                chg_bus = surplus if surplus < max_power else max_power
-                if max_in_bus < chg_bus:
-                    chg_bus = max_in_bus
-                stored += chg_bus * eta_chg
-                total_export += surplus - chg_bus
-            else:
-                total_export += surplus
-        else:
-            deficit = load - pv
-            if stored > 0.0 and deficit > 0.0:
-                max_out_bus = stored * eta_dis
-                dis_bus = deficit if deficit < max_power else max_power
-                if max_out_bus < dis_bus:
-                    dis_bus = max_out_bus
-                stored -= dis_bus / eta_dis
-                total_import += deficit - dis_bus
-            else:
-                total_import += deficit
-
-    return total_import, total_export
-
-
 def _build_20yr_degraded_flows(
     pv_kw_10yr: np.ndarray,
     load_kw_10yr: np.ndarray,
     yearly_runs: list[dict],
     capacity_kwh: float,
     part_c_constants: dict,
+    median_idx: int | None = None,
 ) -> list[tuple[float, float]]:
-    """Computes (grid_import_kwh, grid_export_kwh) for Years 1..20 on the median weather year(s)."""
-    n_years = pv_kw_10yr.shape[0]
-    sorted_idx = sorted(range(n_years), key=lambda idx: yearly_runs[idx]["grid_import_kwh"])
-    mid = n_years // 2
-    median_indices = [sorted_idx[mid]] if n_years % 2 == 1 else [sorted_idx[mid - 1], sorted_idx[mid]]
+    """Computes (grid_import_kwh, grid_export_kwh) for Years 1..20 on the selected median weather year."""
+    idx = median_idx if median_idx is not None else _select_median_year_index(yearly_runs)
 
     deg_rate = PART_D_CONSTANTS["pv_annual_degradation"]
     horizon = PART_D_CONSTANTS["analysis_years"]
 
-    usable_dod = float(part_c_constants.get("usable_dod", 0.85))
-    c_rate_max = float(part_c_constants.get("c_rate_max", 0.50))
-    eta_chg = float(part_c_constants.get("charge_efficiency", 0.96))
-    eta_dis = float(part_c_constants.get("discharge_efficiency", 0.96))
+    usable_dod = float(part_c_constants.get("usable_dod", PART_C_CONSTANTS["usable_dod"]))
+    c_rate_max = float(part_c_constants.get("c_rate_max", PART_C_CONSTANTS["c_rate_max"]))
+    eta_chg = float(part_c_constants.get("charge_efficiency", PART_C_CONSTANTS["charge_efficiency"]))
+    eta_dis = float(part_c_constants.get("discharge_efficiency", PART_C_CONSTANTS["discharge_efficiency"]))
 
     flows_20yr: list[tuple[float, float]] = []
     for yr_t in range(1, horizon + 1):
         deg_factor = (1.0 - deg_rate) ** (yr_t - 1)
-        imp_samples = []
-        exp_samples = []
-        for idx in median_indices:
-            imp_kwh, exp_kwh = _simulate_degraded_year_flows(
-                pv_kw=pv_kw_10yr[idx] * deg_factor,
-                load_kw=load_kw_10yr[idx],
-                capacity_kwh=capacity_kwh,
-                usable_dod=usable_dod,
-                c_rate_max=c_rate_max,
-                eta_chg=eta_chg,
-                eta_dis=eta_dis,
-            )
-            imp_samples.append(imp_kwh)
-            exp_samples.append(exp_kwh)
-
-        flows_20yr.append((float(np.mean(imp_samples)), float(np.mean(exp_samples))))
+        dispatch = _run_hourly_dispatch(
+            pv_kw=pv_kw_10yr[idx] * deg_factor,
+            load_kw=load_kw_10yr[idx],
+            capacity_kwh=capacity_kwh,
+            usable_dod=usable_dod,
+            c_rate_max=c_rate_max,
+            eta_chg=eta_chg,
+            eta_dis=eta_dis,
+        )
+        flows_20yr.append((dispatch["grid_import_kwh"], dispatch["grid_export_kwh"]))
 
     return flows_20yr
 
@@ -886,10 +860,12 @@ def _evaluate_cashflow_case(
     payback_years: float | None = None
     year1_gross_savings = 0.0
     year1_net_cashflow = 0.0
+    total_gross_savings_20yr = 0.0
 
     for yr_t, (grid_import_kwh, grid_export_kwh) in enumerate(flows_20yr, start=1):
         avoided_import_kwh = max(0.0, annual_load_kwh - grid_import_kwh)
         gross_savings = (avoided_import_kwh * grid_price_eur_kwh) + (grid_export_kwh * fit_eur_kwh)
+        total_gross_savings_20yr += gross_savings
         reserve_cost = yr10_reserve_eur if yr_t == reserve_year else 0.0
         net_cf = gross_savings - annual_om_eur - reserve_cost
 
@@ -911,6 +887,7 @@ def _evaluate_cashflow_case(
         "battery_cost_eur": round(battery_capex_eur, 0),
         "year1_gross_savings_eur": round(year1_gross_savings, 0),
         "year1_net_cashflow_eur": round(year1_net_cashflow, 0),
+        "total_gross_savings_20yr_eur": round(total_gross_savings_20yr, 0),
         "simple_payback_years": payback_years,
         "net_profit_20yr_eur": round(cumulative, 0),
         "npv_20yr_eur": round(npv, 0),
@@ -955,6 +932,7 @@ def run_part_d(
             yearly_runs=scenario["yearly_runs"],
             capacity_kwh=cap,
             part_c_constants=part_c_constants,
+            median_idx=scenario.get("median_weather_year_index"),
         )
 
         base_case = _evaluate_cashflow_case(
@@ -1093,22 +1071,21 @@ def run_part_e(
             next_capex = float(next_val["upfront_cost_eur"]["base"])
             delta_capex = round(next_capex - prev_capex, 0)
 
-            prev_avg_cf = (
-                float(prev_val["upfront_cost_eur"]["base"])
-                + float(prev_val["net_profit_20yr_eur"]["base"])
-            ) / analysis_years
-            next_avg_cf = (
-                float(next_val["upfront_cost_eur"]["base"])
-                + float(next_val["net_profit_20yr_eur"]["base"])
-            ) / analysis_years
+            # Extra annual bill savings (20-year average gross bill + export savings)
+            prev_avg_bill_sav = float(prev_val["cases"]["base"]["total_gross_savings_20yr_eur"]) / analysis_years
+            next_avg_bill_sav = float(next_val["cases"]["base"]["total_gross_savings_20yr_eur"]) / analysis_years
+            delta_avg_bill_sav = round(next_avg_bill_sav - prev_avg_bill_sav, 2)
+
+            prev_avg_cf = (prev_capex + float(prev_val["net_profit_20yr_eur"]["base"])) / analysis_years
+            next_avg_cf = (next_capex + float(next_val["net_profit_20yr_eur"]["base"])) / analysis_years
             delta_avg_cf = round(next_avg_cf - prev_avg_cf, 2)
 
             prev_yr1_sav = float(prev_val["year1_gross_savings_eur"]["base"])
             next_yr1_sav = float(next_val["year1_gross_savings_eur"]["base"])
             delta_yr1_sav = round(next_yr1_sav - prev_yr1_sav, 0)
 
-            if delta_avg_cf > 0.0 and delta_capex > 0.0:
-                marginal_payback: float | None = round(delta_capex / delta_avg_cf, 1)
+            if delta_avg_bill_sav > 0.0 and delta_capex > 0.0:
+                marginal_payback: float | None = round(delta_capex / delta_avg_bill_sav, 1)
                 passes = marginal_payback <= payback_limit
                 near_threshold = abs(marginal_payback - payback_limit) <= near_window
                 fail_code = "payback_exceeded"
@@ -1127,6 +1104,7 @@ def run_part_e(
                 "from_kwh": prev_cap,
                 "to_kwh": next_cap,
                 "delta_capex_eur": delta_capex,
+                "delta_avg_annual_bill_savings_eur": delta_avg_bill_sav,
                 "delta_avg_annual_net_cf_eur": delta_avg_cf,
                 "delta_year1_savings_eur": delta_yr1_sav,
                 "marginal_payback_years": marginal_payback,
