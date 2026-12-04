@@ -199,7 +199,12 @@ def _split_to_10x8760(
     idx = pd.to_datetime(series_kw.index)
     if idx.tz is None:
         idx = idx.tz_localize("UTC")
-    local_idx = idx.tz_convert(local_tz).floor("h").tz_localize(None)
+    else:
+        idx = idx.tz_convert("UTC")
+
+    # Floor in UTC first so autumn DST fallback never creates ambiguous local timestamps
+    utc_floored_idx = idx.floor("h")
+    local_idx = utc_floored_idx.tz_convert(local_tz).tz_localize(None)
 
     s = pd.Series(series_kw.to_numpy(dtype=float), index=local_idx)
     if s.isna().any():
@@ -264,8 +269,8 @@ def fetch_unit_pv_10yr(
     roof_type: str,
     effective_direction: str,
     orientations: list[tuple[float, float]],
-) -> tuple[np.ndarray, str, bool]:
-    """Returns (10, 8760) local-time hourly kW per 1 kWp, source label, and availability flag."""
+) -> tuple[np.ndarray, str, bool, str | None]:
+    """Returns (10, 8760) local-time hourly kW per 1 kWp, source label, availability, and error."""
     start_yr = PART_A_CONSTANTS["pvgis_start_year"]
     end_yr = PART_A_CONSTANTS["pvgis_end_year"]
     loss_pct = PART_A_CONSTANTS["system_loss_pct"]
@@ -284,7 +289,7 @@ def fetch_unit_pv_10yr(
             with np.load(cache_file, allow_pickle=False) as cached:
                 profile = cached["profile"]
                 if profile.shape == (10, 8760) and not np.isnan(profile).any():
-                    return profile, f"PVGIS SARAH-3 ({start_yr}–{end_yr}, cached)", True
+                    return profile, f"PVGIS SARAH-3 ({start_yr}–{end_yr}, cached)", True, None
         except Exception as exc:
             logger.warning("Corrupt PVGIS cache %s ignored: %s", cache_file, exc)
 
@@ -316,16 +321,22 @@ def fetch_unit_pv_10yr(
             roof_type=np.array(roof_type),
             direction=np.array(effective_direction),
         )
-        return profile, f"PVGIS SARAH-3 ({start_yr}–{end_yr})", True
+        return profile, f"PVGIS SARAH-3 ({start_yr}–{end_yr})", True, None
 
     except Exception as exc:
-        logger.warning("PVGIS unavailable (%s); checking offline spatial fallback.", exc)
+        err_msg = f"{type(exc).__name__}: {exc}"
+        logger.warning("PVGIS unavailable (%s); checking offline spatial fallback.", err_msg)
         fallback = _find_nearest_cached_profile(lat, lon, roof_type, effective_direction)
         if fallback is not None:
             fb_profile, dist_km = fallback
-            return fb_profile, f"PVGIS Offline Fallback (~{dist_km} km away, {start_yr}–{end_yr})", True
+            return (
+                fb_profile,
+                f"PVGIS Offline Fallback (~{dist_km} km away, {start_yr}–{end_yr})",
+                True,
+                err_msg,
+            )
 
-        return np.zeros((10, 8760), dtype=float), "PVGIS Unavailable (no offline cache)", False
+        return np.zeros((10, 8760), dtype=float), "PVGIS Unavailable (no offline cache)", False, err_msg
 
 
 def run_part_a(
@@ -342,7 +353,7 @@ def run_part_a(
     grid_low, grid_high = get_state_grid_band(loc["state"])
     sizing = size_pv_system(roof_type, direction, roof_area_m2, roof_preset, panel_tier)
 
-    unit_pv_10yr, yield_source, pvgis_available = fetch_unit_pv_10yr(
+    unit_pv_10yr, yield_source, pvgis_available, pvgis_error = fetch_unit_pv_10yr(
         lat=loc["lat"],
         lon=loc["lon"],
         roof_type=sizing["roof_type"],
@@ -368,6 +379,7 @@ def run_part_a(
         "system_size_kwp": sizing["system_size_kwp"],
         "yield_source": yield_source,
         "pvgis_available": pvgis_available,
+        "pvgis_error": pvgis_error,
         "pv_kw_10yr": pv_kw_10yr,
         "median_annual_yield_kwh": int(round(float(np.median(annual_yields_10yr)))),
         "annual_yield_range_kwh": (
@@ -452,7 +464,6 @@ def _build_single_year_load(
     baseload_kw = (annual_meter_kwh * baseload_share) / 8760.0
     active_target_kwh = annual_meter_kwh * (1.0 - baseload_share)
 
-    # Normalize each 24h template to the workday daily sum before applying daily multipliers
     workday_sum = WORKDAY_24H.sum()
     workday_scaled = WORKDAY_24H * PART_B_CONSTANTS["workday_day_factor"]
     saturday_scaled = SATURDAY_24H * (workday_sum / SATURDAY_24H.sum()) * PART_B_CONSTANTS["saturday_day_factor"]
@@ -1071,7 +1082,6 @@ def run_part_e(
             next_capex = float(next_val["upfront_cost_eur"]["base"])
             delta_capex = round(next_capex - prev_capex, 0)
 
-            # Extra annual bill savings (20-year average gross bill + export savings)
             prev_avg_bill_sav = float(prev_val["cases"]["base"]["total_gross_savings_20yr_eur"]) / analysis_years
             next_avg_bill_sav = float(next_val["cases"]["base"]["total_gross_savings_20yr_eur"]) / analysis_years
             delta_avg_bill_sav = round(next_avg_bill_sav - prev_avg_bill_sav, 2)
