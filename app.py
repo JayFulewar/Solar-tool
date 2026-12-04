@@ -10,6 +10,10 @@ from engine import (
     PART_D_CONSTANTS,
     PART_E_CONSTANTS,
     ROOF_PRESETS_M2,
+    _run_hourly_dispatch,
+    get_default_grid_price_eur_kwh,
+    get_state_grid_band,
+    resolve_location,
     run_full_pipeline,
 )
 
@@ -19,6 +23,7 @@ st.title("☀️ Solar & Battery Check for Your Home")
 MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 DEFAULT_ANNUAL_KWH = 3500.0
+DEFAULT_PLZ = "90522"
 
 STOP_CODE_MESSAGES = {
     "below_min_kwp": (
@@ -38,12 +43,24 @@ STOP_CODE_MESSAGES = {
     ),
 }
 
+
+def _default_tariff_for_plz(plz: str) -> float:
+    try:
+        loc = resolve_location(plz, "DE")
+        low, high = get_state_grid_band(loc["state"])
+        return round((float(low) + float(high)) / 2.0, 3)
+    except Exception:
+        return 0.364
+
+
 if "annual_kwh" not in st.session_state:
     st.session_state["annual_kwh"] = DEFAULT_ANNUAL_KWH
 if "manual_roof_area_m2" not in st.session_state:
     st.session_state["manual_roof_area_m2"] = ROOF_PRESETS_M2["standard"]
+if "last_plz" not in st.session_state:
+    st.session_state["last_plz"] = DEFAULT_PLZ
 if "grid_price_eur_kwh" not in st.session_state:
-    st.session_state["grid_price_eur_kwh"] = 0.364
+    st.session_state["grid_price_eur_kwh"] = _default_tariff_for_plz(DEFAULT_PLZ)
 
 
 def _build_median_monthly_df(
@@ -58,12 +75,14 @@ def _build_median_monthly_df(
     yearly_runs = scenario["yearly_runs"]
 
     n_years = pv_10yr.shape[0]
-    sorted_idx = sorted(range(n_years), key=lambda idx: yearly_runs[idx]["grid_import_kwh"])
-    mid = n_years // 2
-    med_indices = [sorted_idx[mid]] if n_years % 2 == 1 else [sorted_idx[mid - 1], sorted_idx[mid]]
+    if "median_weather_year_index" in scenario:
+        med_idx = int(scenario["median_weather_year_index"])
+    else:
+        sorted_idx = sorted(range(n_years), key=lambda idx: yearly_runs[idx]["grid_import_kwh"])
+        med_idx = sorted_idx[(n_years - 1) // 2]
 
-    pv_med = pv_10yr[med_indices].mean(axis=0)
-    load_med = load_10yr[med_indices].mean(axis=0)
+    pv_med = pv_10yr[med_idx]
+    load_med = load_10yr[med_idx]
 
     usable_cap = float(selected_kwh) * float(PART_C_CONSTANTS["usable_dod"])
     max_pwr = float(selected_kwh) * float(PART_C_CONSTANTS["c_rate_max"])
@@ -103,7 +122,7 @@ def _build_median_monthly_df(
             self_used_h[h] = pv + batt_used
             import_h[h] = imp_val
 
-    idx_8760 = pd.date_range("2026-01-01 00:00", periods=8760, freq="h")
+    idx_8760 = pd.date_range("2023-01-01 00:00", periods=8760, freq="h")
     hourly_df = pd.DataFrame(
         {
             "PV Yield (kWh)": pv_med,
@@ -140,26 +159,57 @@ def _render_grouped_month_bar(df: pd.DataFrame, columns: list[str], height: int 
 
 
 def _build_cumulative_cashflow_df(
+    part_a_res: dict,
+    part_b_res: dict,
+    part_c_res: dict,
     part_d_res: dict,
     selected_kwh: float,
 ) -> pd.DataFrame:
     years = int(PART_D_CONSTANTS["analysis_years"])
-    deg = float(PART_D_CONSTANTS["pv_annual_degradation"])
+    deg_rate = float(PART_D_CONSTANTS["pv_annual_degradation"])
+    om_frac = float(PART_D_CONSTANTS["pv_annual_om_frac"])
     reserve_yr = int(PART_D_CONSTANTS["battery_reserve_year"])
     reserve_eur_kwh = float(PART_D_CONSTANTS["battery_year10_reserve_eur_kwh"])
+    tariff = float(part_d_res["grid_price_eur_kwh"])
+    fit = float(part_d_res["feed_in_tariff_eur_kwh"])
+    annual_load_kwh = float(part_b_res["annual_consumption_kwh"])
 
-    deg_factor = (1.0 - (1.0 - deg) ** years) / max(deg, 1e-6)
-    avg_deg_mult = deg_factor / years
+    pv_10yr = np.asarray(part_a_res["pv_kw_10yr"], dtype=float)
+    load_10yr = np.asarray(part_b_res["load_kw_10yr"], dtype=float)
 
-    sel_val = part_d_res["valuations_by_capacity"][float(selected_kwh)]["cases"]["base"]
-    pv0_val = part_d_res["valuations_by_capacity"][0.0]["cases"]["base"]
+    def _annual_net_series(kwh_cap: float) -> list[float]:
+        val_case = part_d_res["valuations_by_capacity"][kwh_cap]["cases"]["base"]
+        pv_turnkey = float(val_case["pv_turnkey_eur"])
+        annual_om = pv_turnkey * om_frac
+        yr10_reserve = kwh_cap * reserve_eur_kwh
 
-    sel_capex = float(sel_val["upfront_cost_eur"])
-    sel_yr1_net = float(sel_val["year1_net_cashflow_eur"])
-    sel_reserve = float(selected_kwh) * reserve_eur_kwh
+        scen = part_c_res["battery_scenarios"][kwh_cap]
+        yearly_runs = scen["yearly_runs"]
+        if "median_weather_year_index" in scen:
+            med_idx = int(scen["median_weather_year_index"])
+        else:
+            sorted_idx = sorted(range(len(yearly_runs)), key=lambda i: yearly_runs[i]["grid_import_kwh"])
+            med_idx = sorted_idx[(len(yearly_runs) - 1) // 2]
 
-    pv0_capex = float(pv0_val["upfront_cost_eur"])
-    pv0_yr1_net = float(pv0_val["year1_net_cashflow_eur"])
+        net_by_yr: list[float] = []
+        for yr_t in range(1, years + 1):
+            deg_factor = (1.0 - deg_rate) ** (yr_t - 1)
+            dispatch = _run_hourly_dispatch(
+                pv_kw=pv_10yr[med_idx] * deg_factor,
+                load_kw=load_10yr[med_idx],
+                capacity_kwh=kwh_cap,
+            )
+            avoided_import = max(0.0, annual_load_kwh - dispatch["grid_import_kwh"])
+            gross_sav = avoided_import * tariff + dispatch["grid_export_kwh"] * fit
+            res_cost = yr10_reserve if yr_t == reserve_yr else 0.0
+            net_by_yr.append(gross_sav - annual_om - res_cost)
+        return net_by_yr
+
+    sel_capex = float(part_d_res["valuations_by_capacity"][float(selected_kwh)]["cases"]["base"]["upfront_cost_eur"])
+    pv0_capex = float(part_d_res["valuations_by_capacity"][0.0]["cases"]["base"]["upfront_cost_eur"])
+
+    sel_series = _annual_net_series(float(selected_kwh))
+    pv0_series = _annual_net_series(0.0)
 
     rows = []
     cum_selected = -sel_capex
@@ -167,10 +217,8 @@ def _build_cumulative_cashflow_df(
 
     for yr in range(0, years + 1):
         if yr > 0:
-            cum_selected += sel_yr1_net * avg_deg_mult
-            cum_pv_only += pv0_yr1_net * avg_deg_mult
-            if yr == reserve_yr and float(selected_kwh) > 0.0:
-                cum_selected -= sel_reserve
+            cum_selected += sel_series[yr - 1]
+            cum_pv_only += pv0_series[yr - 1]
 
         rows.append(
             {
@@ -253,7 +301,12 @@ def _cached_pipeline_run(
 
 with st.sidebar:
     st.header("1. Home & Load Requirement")
-    postal_code = st.text_input("Postal code (PLZ)", value="90522", max_chars=10)
+    postal_code = st.text_input("Postal code (PLZ)", value=DEFAULT_PLZ, max_chars=10)
+
+    clean_plz_sidebar = postal_code.strip()
+    if clean_plz_sidebar != st.session_state["last_plz"]:
+        st.session_state["last_plz"] = clean_plz_sidebar
+        st.session_state["grid_price_eur_kwh"] = _default_tariff_for_plz(clean_plz_sidebar)
 
     roof_type = st.radio(
         "Roof type",
@@ -265,19 +318,19 @@ with st.sidebar:
     if roof_type == "slanted":
         direction = st.selectbox(
             "Roof direction",
-            options=["south", "east_west", "north"],
-            format_func=lambda x: {"south": "South", "east_west": "East / West", "north": "North"}[x],
+            options=["south", "east_west"],
+            format_func=lambda x: {"south": "South", "east_west": "East / West"}[x],
         )
     else:
         direction = "east_west"
 
-    use_manual_roof_area = st.checkbox("Enter exact roof area manually (m²)", value=False)
+    use_manual_roof_area = st.checkbox("Enter gross roof area manually (m²)", value=False)
     if use_manual_roof_area:
         roof_preset = "standard"
         roof_area_m2: float | None = st.number_input(
-            "Usable roof area (m²)",
-            min_value=5.0,
-            max_value=500.0,
+            "Gross roof area (m²)",
+            min_value=float(PART_A_CONSTANTS["min_roof_area_m2"]),
+            max_value=float(PART_A_CONSTANTS["max_roof_area_m2"]),
             key="manual_roof_area_m2",
             step=1.0,
         )
@@ -442,7 +495,7 @@ try:
 
     st.divider()
     st.markdown("**20-Year Cumulative Net Cash Flow (Base Estimate, Undiscounted)**")
-    cashflow_df = _build_cumulative_cashflow_df(part_d, selected_kwh)
+    cashflow_df = _build_cumulative_cashflow_df(part_a, part_b, part_c, part_d, selected_kwh)
     st.line_chart(cashflow_df, height=300)
 
     monthly_grid_df = pd.DataFrame(
@@ -464,7 +517,7 @@ try:
     with st.expander("Key Engineering & Economic Assumptions"):
         st.markdown(
             f"""
-- **Load profile:** Standard single-household BDEW seasonal (`winter` / `transition` / `summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights scaled to your annual kWh
+- **Load profile:** Standard single-household BDEW seasonal and day-type hourly weights scaled to your annual kWh
 - **Turnkey pricing (0% VAT):** PV base €{PART_D_CONSTANTS['pv_cost_eur_kwp'][1]:,.0f}/kWp (€{PART_D_CONSTANTS['pv_cost_eur_kwp'][0]:,.0f}–€{PART_D_CONSTANTS['pv_cost_eur_kwp'][2]:,.0f}/kWp), LFP battery base €{PART_D_CONSTANTS['battery_cost_eur_kwh'][1]:,.0f}/kWh (€{PART_D_CONSTANTS['battery_cost_eur_kwh'][0]:,.0f}–€{PART_D_CONSTANTS['battery_cost_eur_kwh'][2]:,.0f}/kWh), flat-roof adder +{PART_D_CONSTANTS['flat_roof_adder_frac']*100:.0f}% on PV, compliant meter cabinet assumed (€0 upgrade)
 - **PV system losses & aging:** {PART_A_CONSTANTS['system_loss_pct']:.1f}% in PVGIS; annual degradation: {PART_D_CONSTANTS['pv_annual_degradation']*100:.1f}%/yr over {PART_D_CONSTANTS['analysis_years']} years (real today's euros, {PART_D_CONSTANTS['real_discount_rate']*100:.1f}% real discount rate for NPV)
 - **Battery dispatch:** {int(PART_C_CONSTANTS['usable_dod']*100)}% usable DoD, {PART_C_CONSTANTS['c_rate_max']}C max power, {PART_C_CONSTANTS['charge_efficiency']*100:.0f}% charge / {PART_C_CONSTANTS['discharge_efficiency']*100:.0f}% discharge efficiency, €{PART_D_CONSTANTS['battery_year10_reserve_eur_kwh']:.0f}/kWh mid-life reserve in Year {PART_D_CONSTANTS['battery_reserve_year']}
