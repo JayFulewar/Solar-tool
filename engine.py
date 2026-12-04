@@ -430,34 +430,19 @@ def _build_single_year_load(
     annual_meter_kwh: float,
     year: int,
     rng: np.random.Generator,
-    daytime_home: bool = False,
-    has_ev: bool = False,
-    has_heat_pump: bool = False,
 ) -> np.ndarray:
     """Reconstructs one 8,760-hour single-household demand curve for a given calendar year."""
     baseload_share = PART_B_CONSTANTS["baseload_share"]
     baseload_kw = (annual_meter_kwh * baseload_share) / 8760.0
     active_target_kwh = annual_meter_kwh * (1.0 - baseload_share)
 
-    workday_base = WORKDAY_24H.copy()
-    if daytime_home:
-        workday_base[9:16] *= 1.25
-    if has_ev:
-        workday_base[18:23] += 0.35
-    if has_heat_pump:
-        workday_base[5:9] += 0.20
-
-    workday_sum = workday_base.sum()
+    workday_sum = WORKDAY_24H.sum()
+    workday_scaled = WORKDAY_24H
     saturday_scaled = SATURDAY_24H * (workday_sum / SATURDAY_24H.sum()) * PART_B_CONSTANTS["saturday_day_factor"]
     sunday_scaled = SUNDAY_24H * (workday_sum / SUNDAY_24H.sum()) * PART_B_CONSTANTS["sunday_day_factor"]
 
     weekdays = _year_day_types_365(year)
     seasonal_365 = _bdew_seasonal_factors_365()
-    if has_heat_pump:
-        d = np.arange(1, 366, dtype=float)
-        hp_winter = 1.0 + 0.35 * np.cos(2.0 * np.pi * (d - 20.0) / 365.0)
-        seasonal_365 = seasonal_365 * np.clip(hp_winter, 0.7, 1.4)
-        seasonal_365 /= np.mean(seasonal_365)
 
     daily_noise = np.clip(
         rng.normal(1.0, PART_B_CONSTANTS["daily_variability_sigma"], size=365),
@@ -474,7 +459,7 @@ def _build_single_year_load(
         elif wd == 6:
             base_24h = sunday_scaled
         else:
-            base_24h = workday_base
+            base_24h = workday_scaled
 
         day_profile = base_24h * seasonal_365[day_idx] * daily_noise[day_idx]
 
@@ -501,9 +486,6 @@ def _build_single_year_load(
 def run_part_b(
     annual_consumption_kwh: float | None = None,
     annual_meter_kwh: float | None = None,
-    daytime_home: bool = False,
-    has_ev: bool = False,
-    has_heat_pump: bool = False,
     start_year: int = PART_B_CONSTANTS["start_year"],
     end_year: int = PART_B_CONSTANTS["end_year"],
 ) -> dict:
@@ -522,14 +504,7 @@ def run_part_b(
 
     rng = np.random.default_rng(PART_B_CONSTANTS["random_seed"])
     yearly_loads = [
-        _build_single_year_load(
-            kwh,
-            yr,
-            rng,
-            daytime_home=daytime_home,
-            has_ev=has_ev,
-            has_heat_pump=has_heat_pump,
-        )
+        _build_single_year_load(kwh, yr, rng)
         for yr in range(start_year, end_year + 1)
     ]
     load_kw_10yr = np.vstack(yearly_loads)
@@ -1075,7 +1050,7 @@ def run_part_d(
 PART_E_CONSTANTS = {
     "min_pv_kwp_for_battery": 3.5,               # Below 3.5 kWp -> recommend 0 kWh
     "standard_household_max_payback_yrs": 11.5,  # Standard household limit (yrs)
-    "high_self_use_max_payback_yrs": 10.0,       # Heat-pump / daytime-load limit (yrs)
+    "high_self_use_max_payback_yrs": 10.0,       # Optional elevated self-use ceiling (yrs)
     "near_threshold_window_yrs": 0.5,            # Borderline indicator window (+/- yrs)
 }
 
@@ -1190,14 +1165,11 @@ def run_full_pipeline(
     roof_area_m2: float | None,
     roof_preset: str,
     annual_kwh: float,
-    daytime_home: bool,
-    has_ev: bool,
-    has_heat_pump: bool,
     panel_tier: str,
     grid_price_eur_kwh: float,
-    high_self_use_profile: bool,
+    high_self_use_profile: bool = False,
 ) -> dict:
-    """Runs Parts A through E sequentially and returns all stage outputs."""
+    """Runs Parts A through E sequentially for a standard household load profile."""
     part_a = run_part_a(
         postal_code=postal_code,
         roof_type=roof_type,
@@ -1208,9 +1180,6 @@ def run_full_pipeline(
     )
     part_b = run_part_b(
         annual_consumption_kwh=annual_kwh,
-        daytime_home=daytime_home,
-        has_ev=has_ev,
-        has_heat_pump=has_heat_pump,
     )
     part_c = run_part_c(
         part_a_result=part_a,
