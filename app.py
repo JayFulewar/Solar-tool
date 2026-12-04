@@ -11,7 +11,6 @@ from engine import (
     PART_E_CONSTANTS,
     ROOF_PRESETS_M2,
     _build_20yr_degraded_flows,
-    _run_hourly_dispatch,
     get_state_grid_band,
     resolve_location,
     run_full_pipeline,
@@ -280,7 +279,6 @@ def _cached_pipeline_run(
     annual_kwh: float,
     panel_tier: str,
     grid_price_eur_kwh: float,
-    high_self_use_profile: bool,
 ) -> dict:
     return run_full_pipeline(
         postal_code=postal_code,
@@ -291,7 +289,7 @@ def _cached_pipeline_run(
         annual_kwh=annual_kwh,
         panel_tier=panel_tier,
         grid_price_eur_kwh=grid_price_eur_kwh,
-        high_self_use_profile=high_self_use_profile,
+        high_self_use_profile=False,
     )
 
 
@@ -370,10 +368,6 @@ with col1:
         f"**Standard Module:** {PANEL_TIERS['standard']['name']} "
         f"(tilt {PART_A_CONSTANTS['tilt_slanted_deg']:.0f}° slanted / {PART_A_CONSTANTS['tilt_flat_deg']:.0f}° flat)"
     )
-    high_self_use = st.checkbox(
-        f"Elevated self-use threshold ({PART_E_CONSTANTS['high_self_use_max_payback_yrs']:.1f} yrs vs. {PART_E_CONSTANTS['standard_household_max_payback_yrs']:.1f} yrs)",
-        value=False,
-    )
 
 with col2:
     auto_batt = st.checkbox("Use automatic battery recommendation", value=True)
@@ -400,7 +394,6 @@ try:
         annual_kwh=float(annual_kwh),
         panel_tier="standard",
         grid_price_eur_kwh=float(grid_price_eur_kwh),
-        high_self_use_profile=bool(high_self_use),
     )
 
     part_a = bundle["part_a"]
@@ -527,7 +520,7 @@ try:
 - **Turnkey pricing (0% VAT):** PV base €{PART_D_CONSTANTS['pv_cost_eur_kwp'][1]:,.0f}/kWp (€{PART_D_CONSTANTS['pv_cost_eur_kwp'][0]:,.0f}–€{PART_D_CONSTANTS['pv_cost_eur_kwp'][2]:,.0f}/kWp), LFP battery base €{PART_D_CONSTANTS['battery_cost_eur_kwh'][1]:,.0f}/kWh (€{PART_D_CONSTANTS['battery_cost_eur_kwh'][0]:,.0f}–€{PART_D_CONSTANTS['battery_cost_eur_kwh'][2]:,.0f}/kWh), flat-roof adder +{PART_D_CONSTANTS['flat_roof_adder_frac']*100:.0f}% on PV, compliant meter cabinet assumed (€0 upgrade)
 - **PV system losses & aging:** {PART_A_CONSTANTS['system_loss_pct']:.1f}% in PVGIS; annual degradation: {PART_D_CONSTANTS['pv_annual_degradation']*100:.1f}%/yr over {PART_D_CONSTANTS['analysis_years']} years (real today's euros, {PART_D_CONSTANTS['real_discount_rate']*100:.1f}% real discount rate for NPV)
 - **Battery dispatch:** {int(PART_C_CONSTANTS['usable_dod']*100)}% usable DoD, {PART_C_CONSTANTS['c_rate_max']}C max power, {PART_C_CONSTANTS['charge_efficiency']*100:.0f}% charge / {PART_C_CONSTANTS['discharge_efficiency']*100:.0f}% discharge efficiency, €{PART_D_CONSTANTS['battery_year10_reserve_eur_kwh']:.0f}/kWh mid-life reserve in Year {PART_D_CONSTANTS['battery_reserve_year']}
-- **Annual O&M & marginal sizing:** {PART_D_CONSTANTS['pv_annual_om_frac']*100:.1f}% of initial PV capex/yr; min {PART_E_CONSTANTS['min_pv_kwp_for_battery']:.1f} kWp for storage; marginal payback cap {PART_E_CONSTANTS['standard_household_max_payback_yrs']:.1f} yrs standard / {PART_E_CONSTANTS['high_self_use_max_payback_yrs']:.1f} yrs elevated self-use
+- **Annual O&M & marginal sizing:** {PART_D_CONSTANTS['pv_annual_om_frac']*100:.1f}% of initial PV capex/yr; min {PART_E_CONSTANTS['min_pv_kwp_for_battery']:.1f} kWp for storage; standard household marginal payback cap {PART_E_CONSTANTS['standard_household_max_payback_yrs']:.1f} yrs
 - **Feed-in tariff:** {PART_D_CONSTANTS['eeg_fit_up_to_10kwp_eur']*100:.2f} ct/kWh up to 10 kWp and {PART_D_CONSTANTS['eeg_fit_10_to_40kwp_eur']*100:.2f} ct/kWh pro-rata above 10 kWp (EEG late 2026)
             """
         )
