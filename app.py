@@ -10,8 +10,8 @@ from engine import (
     PART_D_CONSTANTS,
     PART_E_CONSTANTS,
     ROOF_PRESETS_M2,
+    _build_20yr_degraded_flows,
     _run_hourly_dispatch,
-    get_default_grid_price_eur_kwh,
     get_state_grid_band,
     resolve_location,
     run_full_pipeline,
@@ -31,11 +31,11 @@ STOP_CODE_MESSAGES = {
         "generation is used immediately and too little surplus remains to justify a battery."
     ),
     "payback_exceeded": (
-        "Stopped at the previous battery tier because the next +5 kWh step takes longer than "
+        "Stopped at the previous battery tier because the next battery tier takes longer than "
         "the marginal payback threshold to pay back its extra hardware cost."
     ),
     "zero_marginal_gain": (
-        "Stopped at the previous battery tier because the next +5 kWh step adds no positive "
+        "Stopped at the previous battery tier because the next battery tier adds no positive "
         "incremental net cash flow."
     ),
     "max_tier_reached": (
@@ -166,7 +166,6 @@ def _build_cumulative_cashflow_df(
     selected_kwh: float,
 ) -> pd.DataFrame:
     years = int(PART_D_CONSTANTS["analysis_years"])
-    deg_rate = float(PART_D_CONSTANTS["pv_annual_degradation"])
     om_frac = float(PART_D_CONSTANTS["pv_annual_om_frac"])
     reserve_yr = int(PART_D_CONSTANTS["battery_reserve_year"])
     reserve_eur_kwh = float(PART_D_CONSTANTS["battery_year10_reserve_eur_kwh"])
@@ -184,23 +183,19 @@ def _build_cumulative_cashflow_df(
         yr10_reserve = kwh_cap * reserve_eur_kwh
 
         scen = part_c_res["battery_scenarios"][kwh_cap]
-        yearly_runs = scen["yearly_runs"]
-        if "median_weather_year_index" in scen:
-            med_idx = int(scen["median_weather_year_index"])
-        else:
-            sorted_idx = sorted(range(len(yearly_runs)), key=lambda i: yearly_runs[i]["grid_import_kwh"])
-            med_idx = sorted_idx[(len(yearly_runs) - 1) // 2]
+        flows_20yr = _build_20yr_degraded_flows(
+            pv_kw_10yr=pv_10yr,
+            load_kw_10yr=load_10yr,
+            yearly_runs=scen["yearly_runs"],
+            capacity_kwh=kwh_cap,
+            part_c_constants=part_c_res.get("part_c_constants", PART_C_CONSTANTS),
+            median_idx=scen.get("median_weather_year_index"),
+        )
 
         net_by_yr: list[float] = []
-        for yr_t in range(1, years + 1):
-            deg_factor = (1.0 - deg_rate) ** (yr_t - 1)
-            dispatch = _run_hourly_dispatch(
-                pv_kw=pv_10yr[med_idx] * deg_factor,
-                load_kw=load_10yr[med_idx],
-                capacity_kwh=kwh_cap,
-            )
-            avoided_import = max(0.0, annual_load_kwh - dispatch["grid_import_kwh"])
-            gross_sav = avoided_import * tariff + dispatch["grid_export_kwh"] * fit
+        for yr_t, (grid_import_kwh, grid_export_kwh) in enumerate(flows_20yr, start=1):
+            avoided_import = max(0.0, annual_load_kwh - grid_import_kwh)
+            gross_sav = avoided_import * tariff + grid_export_kwh * fit
             res_cost = yr10_reserve if yr_t == reserve_yr else 0.0
             net_by_yr.append(gross_sav - annual_om - res_cost)
         return net_by_yr
@@ -285,6 +280,7 @@ def _cached_pipeline_run(
     annual_kwh: float,
     panel_tier: str,
     grid_price_eur_kwh: float,
+    high_self_use_profile: bool,
 ) -> dict:
     return run_full_pipeline(
         postal_code=postal_code,
@@ -295,7 +291,7 @@ def _cached_pipeline_run(
         annual_kwh=annual_kwh,
         panel_tier=panel_tier,
         grid_price_eur_kwh=grid_price_eur_kwh,
-        high_self_use_profile=False,
+        high_self_use_profile=high_self_use_profile,
     )
 
 
@@ -334,6 +330,7 @@ with st.sidebar:
             key="manual_roof_area_m2",
             step=1.0,
         )
+        displayed_area_m2 = float(roof_area_m2)
     else:
         roof_area_m2 = None
         roof_preset = st.selectbox(
@@ -346,7 +343,7 @@ with st.sidebar:
                 "large": "Large (~90 m²)",
             }[x],
         )
-        st.session_state["manual_roof_area_m2"] = ROOF_PRESETS_M2[roof_preset]
+        displayed_area_m2 = float(ROOF_PRESETS_M2[roof_preset])
 
     annual_kwh = st.number_input(
         "Annual load requirement (kWh/yr)",
@@ -369,11 +366,13 @@ st.subheader("2. Hardware Options")
 col1, col2 = st.columns(2)
 
 with col1:
-    panel_tier = st.selectbox(
-        "Panel tier (~2.0 m² per panel)",
-        options=list(PANEL_TIERS.keys()),
-        index=1,
-        format_func=lambda k: PANEL_TIERS[k]["name"],
+    st.markdown(
+        f"**Standard Module:** {PANEL_TIERS['standard']['name']} "
+        f"(tilt {PART_A_CONSTANTS['tilt_slanted_deg']:.0f}° slanted / {PART_A_CONSTANTS['tilt_flat_deg']:.0f}° flat)"
+    )
+    high_self_use = st.checkbox(
+        f"Elevated self-use threshold ({PART_E_CONSTANTS['high_self_use_max_payback_yrs']:.1f} yrs vs. {PART_E_CONSTANTS['standard_household_max_payback_yrs']:.1f} yrs)",
+        value=False,
     )
 
 with col2:
@@ -392,19 +391,16 @@ with col2:
 
 try:
     clean_plz = postal_code.strip()
-    effective_area_m2 = (
-        float(roof_area_m2) if roof_area_m2 is not None else float(st.session_state["manual_roof_area_m2"])
-    )
-
     bundle = _cached_pipeline_run(
         postal_code=clean_plz,
         roof_type=roof_type,
         direction=direction,
-        roof_area_m2=effective_area_m2,
+        roof_area_m2=roof_area_m2,
         roof_preset=roof_preset,
         annual_kwh=float(annual_kwh),
-        panel_tier=panel_tier,
+        panel_tier="standard",
         grid_price_eur_kwh=float(grid_price_eur_kwh),
+        high_self_use_profile=bool(high_self_use),
     )
 
     part_a = bundle["part_a"]
@@ -412,6 +408,16 @@ try:
     part_c = bundle["part_c"]
     part_d = bundle["part_d"]
     part_e = bundle["part_e"]
+
+    if not part_a.get("pvgis_available", True):
+        err_detail = f" (`{part_a['pvgis_error']}`)" if part_a.get("pvgis_error") else ""
+        st.warning(
+            f"PVGIS yield data could not be loaded{err_detail}. "
+            "All PV yield, self-sufficiency, and savings figures below are set to **0**."
+        )
+        if st.button("Retry PVGIS (Clear Cache)"):
+            st.cache_data.clear()
+            st.rerun()
 
     recommended_kwh = float(part_e["recommended_battery_kwh"])
     selected_kwh = recommended_kwh if battery_input is None else float(battery_input)
@@ -433,7 +439,7 @@ try:
         f"Data source: {part_a.get('yield_source', 'PVGIS SARAH-3')} | "
         f"Load model: Standard single-household BDEW seasonal & day-type | "
         f"Electricity tariff: €{float(grid_price_eur_kwh):.3f}/kWh | "
-        f"Roof area: {effective_area_m2:.0f} m² | "
+        f"Roof area: {displayed_area_m2:.0f} m² | "
         f"Load requirement: {float(part_b['annual_consumption_kwh']):,.0f} kWh/yr"
     )
 
