@@ -36,9 +36,7 @@ PART_A_CONSTANTS = {
 }
 
 PANEL_TIERS = {
-    "budget": {"name": "Budget (~410 Wp, ~2.0 m²)", "panel_wp": 410, "panel_area_m2": 2.00},
-    "standard": {"name": "Standard (~440 Wp, ~2.0 m²)", "panel_wp": 440, "panel_area_m2": 2.00},
-    "high_eff": {"name": "High-Efficiency (~470 Wp, ~2.0 m²)", "panel_wp": 470, "panel_area_m2": 2.00},
+    "standard": {"name": "Standard (440 Wp, 2.0 m²)", "panel_wp": 440, "panel_area_m2": 2.00},
 }
 
 ROOF_PRESETS_M2 = {
@@ -202,7 +200,6 @@ def _split_to_10x8760(
     else:
         idx = idx.tz_convert("UTC")
 
-    # Floor in UTC first so autumn DST fallback never creates ambiguous local timestamps
     utc_floored_idx = idx.floor("h")
     local_idx = utc_floored_idx.tz_convert(local_tz).tz_localize(None)
 
@@ -220,7 +217,6 @@ def _split_to_10x8760(
 
         yr_series = s.reindex(full_grid, fill_value=0.0)
 
-        # Explicitly enforce 0.0 kW on the skipped spring DST 02:00 hour
         dst_spring_day = _last_sunday_of_march(yr)
         skipped_ts = dst_spring_day + pd.Timedelta(hours=2)
         if skipped_ts in yr_series.index:
