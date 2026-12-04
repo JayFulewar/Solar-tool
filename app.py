@@ -18,40 +18,7 @@ st.title("☀️ Solar & Battery Check for Your Home")
 
 MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-LOAD_PROFILES = {
-    "standard": {
-        "label": "Standard",
-        "daytime_home": False,
-        "has_ev": False,
-        "has_heat_pump": False,
-        "high_self_use": False,
-        "default_kwh": 3500.0,
-    },
-    "with_heating": {
-        "label": "With Heating",
-        "daytime_home": False,
-        "has_ev": False,
-        "has_heat_pump": True,
-        "high_self_use": True,
-        "default_kwh": 7000.0,
-    },
-    "with_ev": {
-        "label": "With EV",
-        "daytime_home": False,
-        "has_ev": True,
-        "has_heat_pump": False,
-        "high_self_use": True,
-        "default_kwh": 6300.0,
-    },
-    "heating_and_ev": {
-        "label": "With Heating & EV",
-        "daytime_home": True,
-        "has_ev": True,
-        "has_heat_pump": True,
-        "high_self_use": True,
-        "default_kwh": 9800.0,
-    },
-}
+DEFAULT_ANNUAL_KWH = 3500.0
 
 STOP_CODE_MESSAGES = {
     "below_min_kwp": (
@@ -71,19 +38,12 @@ STOP_CODE_MESSAGES = {
     ),
 }
 
-if "load_profile_key" not in st.session_state:
-    st.session_state["load_profile_key"] = "standard"
 if "annual_kwh" not in st.session_state:
-    st.session_state["annual_kwh"] = LOAD_PROFILES["standard"]["default_kwh"]
+    st.session_state["annual_kwh"] = DEFAULT_ANNUAL_KWH
 if "manual_roof_area_m2" not in st.session_state:
     st.session_state["manual_roof_area_m2"] = ROOF_PRESETS_M2["standard"]
 if "grid_price_eur_kwh" not in st.session_state:
     st.session_state["grid_price_eur_kwh"] = 0.364
-
-
-def _sync_annual_kwh_from_profile() -> None:
-    selected_key = st.session_state["load_profile_key"]
-    st.session_state["annual_kwh"] = LOAD_PROFILES[selected_key]["default_kwh"]
 
 
 def _build_median_monthly_df(
@@ -275,12 +235,8 @@ def _cached_pipeline_run(
     roof_area_m2: float | None,
     roof_preset: str,
     annual_kwh: float,
-    daytime_home: bool,
-    has_ev: bool,
-    has_heat_pump: bool,
     panel_tier: str,
     grid_price_eur_kwh: float,
-    high_self_use_profile: bool,
 ) -> dict:
     return run_full_pipeline(
         postal_code=postal_code,
@@ -289,12 +245,9 @@ def _cached_pipeline_run(
         roof_area_m2=roof_area_m2,
         roof_preset=roof_preset,
         annual_kwh=annual_kwh,
-        daytime_home=daytime_home,
-        has_ev=has_ev,
-        has_heat_pump=has_heat_pump,
         panel_tier=panel_tier,
         grid_price_eur_kwh=grid_price_eur_kwh,
-        high_self_use_profile=high_self_use_profile,
+        high_self_use_profile=False,
     )
 
 
@@ -341,15 +294,6 @@ with st.sidebar:
             }[x],
         )
         st.session_state["manual_roof_area_m2"] = ROOF_PRESETS_M2[roof_preset]
-
-    load_profile_key = st.selectbox(
-        "Load requirement profile",
-        options=list(LOAD_PROFILES.keys()),
-        key="load_profile_key",
-        on_change=_sync_annual_kwh_from_profile,
-        format_func=lambda k: LOAD_PROFILES[k]["label"],
-    )
-    profile_cfg = LOAD_PROFILES[load_profile_key]
 
     annual_kwh = st.number_input(
         "Annual load requirement (kWh/yr)",
@@ -406,12 +350,8 @@ try:
         roof_area_m2=effective_area_m2,
         roof_preset=roof_preset,
         annual_kwh=float(annual_kwh),
-        daytime_home=bool(profile_cfg["daytime_home"]),
-        has_ev=bool(profile_cfg["has_ev"]),
-        has_heat_pump=bool(profile_cfg["has_heat_pump"]),
         panel_tier=panel_tier,
         grid_price_eur_kwh=float(grid_price_eur_kwh),
-        high_self_use_profile=bool(profile_cfg["high_self_use"]),
     )
 
     part_a = bundle["part_a"]
@@ -438,7 +378,7 @@ try:
     st.subheader(f"Results — {part_a.get('location', clean_plz)}")
     st.caption(
         f"Data source: {part_a.get('yield_source', 'PVGIS SARAH-3')} | "
-        f"Load model: BDEW seasonal & day-type | "
+        f"Load model: Standard single-household BDEW seasonal & day-type | "
         f"Electricity tariff: €{float(grid_price_eur_kwh):.3f}/kWh | "
         f"Roof area: {effective_area_m2:.0f} m² | "
         f"Load requirement: {float(part_b['annual_consumption_kwh']):,.0f} kWh/yr"
@@ -524,11 +464,11 @@ try:
     with st.expander("Key Engineering & Economic Assumptions"):
         st.markdown(
             f"""
-- **Load profile:** BDEW seasonal (`winter` / `transition` / `summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights scaled to your annual kWh, with heating and EV shaping
+- **Load profile:** Standard single-household BDEW seasonal (`winter` / `transition` / `summer`) and day-type (`workday` / `saturday` / `sunday`) hourly weights scaled to your annual kWh
 - **Turnkey pricing (0% VAT):** PV base €{PART_D_CONSTANTS['pv_cost_eur_kwp'][1]:,.0f}/kWp (€{PART_D_CONSTANTS['pv_cost_eur_kwp'][0]:,.0f}–€{PART_D_CONSTANTS['pv_cost_eur_kwp'][2]:,.0f}/kWp), LFP battery base €{PART_D_CONSTANTS['battery_cost_eur_kwh'][1]:,.0f}/kWh (€{PART_D_CONSTANTS['battery_cost_eur_kwh'][0]:,.0f}–€{PART_D_CONSTANTS['battery_cost_eur_kwh'][2]:,.0f}/kWh), flat-roof adder +{PART_D_CONSTANTS['flat_roof_adder_frac']*100:.0f}% on PV, compliant meter cabinet assumed (€0 upgrade)
 - **PV system losses & aging:** {PART_A_CONSTANTS['system_loss_pct']:.1f}% in PVGIS; annual degradation: {PART_D_CONSTANTS['pv_annual_degradation']*100:.1f}%/yr over {PART_D_CONSTANTS['analysis_years']} years (real today's euros, {PART_D_CONSTANTS['real_discount_rate']*100:.1f}% real discount rate for NPV)
 - **Battery dispatch:** {int(PART_C_CONSTANTS['usable_dod']*100)}% usable DoD, {PART_C_CONSTANTS['c_rate_max']}C max power, {PART_C_CONSTANTS['charge_efficiency']*100:.0f}% charge / {PART_C_CONSTANTS['discharge_efficiency']*100:.0f}% discharge efficiency, €{PART_D_CONSTANTS['battery_year10_reserve_eur_kwh']:.0f}/kWh mid-life reserve in Year {PART_D_CONSTANTS['battery_reserve_year']}
-- **Annual O&M & marginal sizing:** {PART_D_CONSTANTS['pv_annual_om_frac']*100:.1f}% of initial PV capex/yr; min {PART_E_CONSTANTS['min_pv_kwp_for_battery']:.1f} kWp for storage; marginal payback cap {PART_E_CONSTANTS['standard_household_max_payback_yrs']:.1f} yrs standard / {PART_E_CONSTANTS['high_self_use_max_payback_yrs']:.1f} yrs high self-use
+- **Annual O&M & marginal sizing:** {PART_D_CONSTANTS['pv_annual_om_frac']*100:.1f}% of initial PV capex/yr; min {PART_E_CONSTANTS['min_pv_kwp_for_battery']:.1f} kWp for storage; marginal payback cap {PART_E_CONSTANTS['standard_household_max_payback_yrs']:.1f} yrs standard / {PART_E_CONSTANTS['high_self_use_max_payback_yrs']:.1f} yrs elevated self-use
 - **Feed-in tariff:** {PART_D_CONSTANTS['eeg_fit_up_to_10kwp_eur']*100:.2f} ct/kWh up to 10 kWp and {PART_D_CONSTANTS['eeg_fit_10_to_40kwp_eur']*100:.2f} ct/kWh pro-rata above 10 kWp (EEG late 2026)
             """
         )
