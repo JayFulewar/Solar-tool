@@ -1,6 +1,6 @@
 # ☀️ Solar Check (`solar-tool`)
 
-**[Live Demo on Streamlit Cloud]((https://solar-tool-lea9engx5uquwdzt3gn3xs.streamlit.app/))**
+**[Live Demo on Streamlit Cloud](https://solar-tool-lea9engx5uquwdzt3gn3xs.streamlit.app/)**
 
 ![Solar Check Dashboard Preview](assets/dashboard_preview.png)
 
