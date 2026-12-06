@@ -1,16 +1,59 @@
-☀️ Residential Solar PV & LFP Battery Techno-Economic Sizing Tool (solar-tool)A transparent, physics-grounded residential solar PV and Lithium Iron Phosphate (LFP) battery pre-feasibility sizing tool for the German market. Built in Python and Streamlit, the engine simulates 10 historical PVGIS SARAH-3 weather years (87,600 hourly steps) aligned to German local time (Europe/Berlin) with calendar-matched BDEW H0 household load profiles, late-2026 German EEG feed-in rules, and marginal payback battery sizing.Key Features10-Year Historical Weather Simulation (Part A): Resolves German 5-digit postal codes (PLZ) to coordinates via pgeocode and fetches 2014–2023 hourly irradiance and ambient temperature data from the EU JRC PVGIS SARAH-3 database (pvlib), accounting for roof packing geometry (80% slanted / 68% flat), tilt/azimuth orientation (35° South or East/West; 15° flat East/West), and 14.0% system losses.Calendar-Aligned Household Demand (Part B): Synthesizes hourly residential electricity consumption from German BDEW H0 standard load profiles matched to the exact weekday/weekend calendar and German public holidays of each historical weather year, including a deterministic stochastic appliance peak overlay.Hourly LFP Dispatch & Energy Conservation (Part C): Evaluates nominal storage tiers (0, 5, 10, 15 kWh) across all 10 weather years (85% usable DoD, 0.5C power limit, 92.16% round-trip efficiency). Every simulated year passes strict hourly energy conservation (< 1e-5 kWh tolerance), and the median weather year is selected by ranking annual grid imports.20-Year German Economic Valuation (Part D): Models 20-year cash flows in real today's euros (0% German residential VAT under § 12 Abs. 3 UStG) across Low, Base, and High turnkey CapEx bands, incorporating 0.4%/yr linear PV degradation, 1.0%/yr O&M, a Year-10 €70/kWh mid-life inverter/BMS reserve, and late-2026 pro-rata EEG feed-in tariffs (7.70 ct/kWh up to 10 kWp; 6.66 ct/kWh above 10 kWp).Marginal Payback Battery Sizing (Part E): Prevents high PV returns from subsidizing oversized storage by evaluating each +5 kWh upgrade incrementally ($\Delta\text{CapEx} / \Delta\text{AvgAnnualBillSavings} \le 11.5\text{ years}$).Interactive Dashboard (app.py): Displays a symmetric 3×2 KPI grid, 20-year cumulative cash flow curves, marginal step breakdowns, tabbed monthly energy flow charts, and 20-year cash flow CSV export.Repository Structuresolar-tool/
-├── app.py                        # Streamlit interactive frontend & visualizations
-├── engine.py                     # 5-stage physics, dispatch, financial & sizing engine
-├── requirements.txt              # Pinned Python dependencies
-├── solar_tool_assumptions.pdf    # Technical specification & economic assumptions sheet
-└── validation/
-    ├── run_validation.py         # Automated benchmark script (PVGIS & HTW Berlin)
-    └── results.md                # Reproducible validation metrics & HTW 2025 audit
-Quickstart & Local InstallationClone the repository:git clone https://github.com/<your-username>/solar-tool.git
-cd solar-tool
-Create a virtual environment and install dependencies:python -m venv .venv
-source .venv/bin/activate        # On Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-(Ensure streamlit>=1.50.0 and pandas>=2.2.0 are installed.)Launch the web application:streamlit run app.py
-Run the benchmark validation suite (optional):python validation/run_validation.py
-Empirical Validation & AccuracyThe simulation engine is benchmarked via validation/run_validation.py (full tables in validation/results.md):Specific PV Yield vs. EU JRC PVGIS SARAH-3 (MAPE: 3.27%): Tested across Hamburg, Hannover, Freiburg, and Munich (14.0% system losses). engine.py models close-mounted roof thermal derating (mountingplace="building") over the 2014–2023 median year, accounting for the ~2–3% lower specific yield compared to JRC's 2005–2023 free-standing reference baseline.Self-Sufficiency (Autarkiegrad) vs. HTW Berlin Unabhängigkeitsrechner (MAE: 6.61 pp, Bias: +6.61 pp): Evaluated in Kassel (PLZ 34117, 4,800 kWh/yr load) across 0–12 kWh usable battery capacity. The expected positive offset stems from three documented modeling differences: (1) hourly BDEW H0 resolution smoothing 1-minute appliance spikes, (2) DC-coupled LFP round-trip efficiency (92.2%) vs. HTW Berlin's AC-coupled reference (83.9%), and (3) discrete panel packing (10.56 kWp on a 60 m² standard roof vs. 10.00 kWp).HTW Berlin Qualitätsstandards für Solarstromrechner (2025): Passes all 5 transparency criteria (explicit usable vs. nominal DoD, annual PV degradation, real-euro evaluation without inflated electricity price escalation, full parameter disclosure, and documented temporal resolution limits).Explicit Scope & LimitationsDesigned as a transparent pre-feasibility screening tool rather than a 3D CAD installer suite, solar-tool operates under the following boundary conditions:Unshaded Roof Geometry: Does not model 3D horizon shading from trees, chimneys, or neighboring buildings.Electrical Infrastructure: Assumes an existing compliant meter cabinet (Zählerschrank, €0 upgrade cost).Load Scope: Models standard residential household electricity demand (excludes electric vehicles and heat pumps).Storage Aging: Assumes constant usable LFP capacity (85% DoD) over the 20-year horizon, buffered financially by a €70/kWh mid-life inverter/BMS reserve in Year 10.
+# ☀️ Solar Check (`solar-tool`)
+
+An open-source residential solar PV and LFP battery techno-economic feasibility tool for Germany—simulating 10 historical PVGIS SARAH-3 weather years (`87,600` hours) with calendar-aligned BDEW H0 household loads and marginal payback storage sizing.
+
+---
+
+## Key Features & 5-Stage Simulation Architecture
+
+1. **Location & Roof Sizing (`Part A`):**
+   - Resolves German 5-digit postal codes (`PLZ`) to coordinates and federal states via `pgeocode` and applies state-specific grid tariff defaults.
+   - Packs `440 Wp` modules (`1.96 m²`) onto slanted (`80%` packing factor, `35°` tilt) or flat (`68%` packing factor, `15°` tilt) roofs across South or East/West orientations.
+   - Fetches 10 years (`2014–2023`) of hourly PVGIS SARAH-3 solar irradiance and module temperature data aligned to `Europe/Berlin` wall-clock time (handling DST transitions cleanly).
+
+2. **Household Load Synthesis (`Part B`):**
+   - Generates 10 calendar-matched annual hourly load profiles (`87,600` hours) using standard single-household BDEW H0 seasonal and weekday/weekend weights scaled to annual consumption (`kWh/yr`), superimposed with deterministic-seed stochastic evening/weekend appliance peaks.
+
+3. **8,760-Hour LFP Battery Dispatch (`Part C`):**
+   - Evaluates candidate nominal battery tiers (`0, 5, 10, 15 kWh`) across all 10 weather years using a greedy self-consumption dispatch model (`85%` usable DoD, `0.5C` max charge/discharge rate, `96%` one-way / `92.16%` round-trip efficiency).
+   - Verifies strict hourly energy conservation (`< 1e-5 kWh` tolerance) and selects the median weather year by grid import for representative monthly flow visualizations.
+
+4. **20-Year Techno-Economic Valuation (`Part D`):**
+   - Models 20-year cash flows in **real today's euros** (`0%` residential VAT under § 12 Abs. 3 UStG) across low, base, and high turnkey CapEx bands (`€1,200–€1,650/kWp` PV; `€500–€800/kWh` LFP battery; `+10%` flat-roof mounting adder).
+   - Incorporates `0.4%/yr` linear PV degradation, `1.5%/yr` PV O&M, a `€70/kWh` mid-life inverter/BMS reserve in Year 10, `3.0%` real discounting for NPV, and late-2026 German EEG pro-rata feed-in tariffs (`7.78 ct/kWh` up to `10 kWp`; `6.73 ct/kWh` above `10 kWp`).
+
+5. **Marginal Payback Battery Sizing (`Part E`):**
+   - Evaluates incremental storage steps (`0 → 5 → 10 → 15 kWh`) strictly on their **marginal payback** ($\Delta\text{CapEx} / \Delta\text{Avg Annual Bill Savings} \le 11.5\text{ yrs}$) so high PV returns never subsidize an unprofitable battery upgrade.
+
+---
+
+## Validation & Benchmark Accuracy
+
+The engine is benchmarked in [`validation/run_validation.py`](validation/run_validation.py) with full results recorded in [`validation/results.md`](validation/results.md):
+
+| Benchmark | Metric | Result | Physical Explanation |
+| :--- | :--- | :---: | :--- |
+| **EU JRC PVGIS SARAH-3** (4 German cities) | Specific Yield MAPE | **`3.27%`** | `engine.py` models roof-mounted thermal rise (`mountingplace="building"`) over 2014–2023 vs. JRC's 2005–2023 free-standing reference (`~2–3%` lower yield). |
+| **HTW Berlin *Unabhängigkeitsrechner*** | Self-Sufficiency MAE | **`6.61 pp`** | Expected positive offset (`+6.61 pp` bias) from hourly BDEW H0 load smoothing vs. 1-min data, `92.2%` DC-coupled vs. `83.9%` AC-coupled RTE, and `10.56 kWp` vs. `10.0 kWp` array size. |
+| **HTW Berlin *Qualitätsstandards* (2025)** | Transparency Audit | **5 / 5 Pass** | Explicit usable vs. nominal capacity, PV degradation, real euros (no tariff inflation), full parameter disclosure, and scope limits. |
+
+---
+
+## Scope & Boundary Conditions
+
+- **Included:** Unshaded slanted or flat residential roofs, standard single-household electricity demand, 2026 German EEG pro-rata remuneration, and low/base/high turnkey market pricing.
+- **Excluded:** 3D horizon/tree shading, existing meter cabinet (*Zählerschrank*) upgrade costs, electric vehicles (EVs), heat pumps, dynamic electricity tariffs, and electrochemical battery capacity fade over 20 years.
+
+---
+
+## Repository Structure
+
+```text
+solar-tool/
+├── app.py                      # Streamlit interactive frontend & Altair visualizations
+├── engine.py                   # 5-stage PVGIS, BDEW H0, dispatch, financial & sizing engine
+├── requirements.txt            # Python package dependencies
+├── validation/
+│   ├── run_validation.py       # Automated PVGIS & HTW Berlin benchmark suite
+│   └── results.md              # Verified validation report & error metrics
+└── README.md
