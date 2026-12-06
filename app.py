@@ -33,22 +33,22 @@ DEFAULT_ROOF_M2 = min(MAX_ROOF_M2, max(MIN_ROOF_M2, float(ROOF_PRESETS_M2["stand
 
 STOP_CODE_MESSAGES = {
     "below_min_kwp": (
-        "Recommended 0 kWh (solar only): roof capacity is below 3.5 kWp, so most daytime "
-        "generation is used immediately and too little surplus remains to justify a battery."
+        "Recommended 0 kWh (solar only): systems below 3.5 kWp leave too little "
+        "surplus generation to justify a battery."
     ),
     "payback_exceeded": (
-        "Stopped at the previous battery tier because the next battery tier takes longer than "
-        "the marginal payback threshold to pay back its extra hardware cost."
+        "Recommended this size because upgrading to the next battery tier takes "
+        "longer than the 11.5-year payback limit to recover its extra cost."
     ),
     "zero_marginal_gain": (
-        "Stopped at the previous battery tier because the next battery tier adds no positive "
-        "incremental net cash flow."
+        "Recommended this size because upgrading to the next battery tier adds "
+        "no net savings over 20 years."
     ),
     "max_tier_reached": (
-        "All tested battery tiers pass the marginal payback threshold."
+        "Recommended the largest tier: every tested battery step pays back its "
+        "extra cost within the 11.5-year limit."
     ),
 }
-
 
 def _clamp_tariff(val: float) -> float:
     return round(min(MAX_TARIFF, max(MIN_TARIFF, float(val))), 3)
