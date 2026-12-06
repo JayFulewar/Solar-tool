@@ -23,6 +23,7 @@ MONTH_ORDER = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "O
 
 DEFAULT_ANNUAL_KWH = 3500.0
 DEFAULT_PLZ = "90522"
+FALLBACK_TARIFF_EUR_KWH = 0.364
 
 STOP_CODE_MESSAGES = {
     "below_min_kwp": (
@@ -38,18 +39,18 @@ STOP_CODE_MESSAGES = {
         "incremental net cash flow."
     ),
     "max_tier_reached": (
-        "All tested battery tiers up to 15 kWh pass the marginal payback threshold."
+        "All tested battery tiers pass the marginal payback threshold."
     ),
 }
 
 
-def _default_tariff_for_plz(plz: str) -> float:
+def _lookup_tariff_for_plz(plz: str) -> float | None:
     try:
         loc = resolve_location(plz, "DE")
         low, high = get_state_grid_band(loc["state"])
         return round((float(low) + float(high)) / 2.0, 3)
     except Exception:
-        return 0.364
+        return None
 
 
 if "annual_kwh" not in st.session_state:
@@ -59,7 +60,10 @@ if "manual_roof_area_m2" not in st.session_state:
 if "last_plz" not in st.session_state:
     st.session_state["last_plz"] = DEFAULT_PLZ
 if "grid_price_eur_kwh" not in st.session_state:
-    st.session_state["grid_price_eur_kwh"] = _default_tariff_for_plz(DEFAULT_PLZ)
+    initial_tariff = _lookup_tariff_for_plz(DEFAULT_PLZ)
+    st.session_state["grid_price_eur_kwh"] = (
+        initial_tariff if initial_tariff is not None else FALLBACK_TARIFF_EUR_KWH
+    )
 
 
 def _build_median_monthly_df(
@@ -83,10 +87,11 @@ def _build_median_monthly_df(
     pv_med = pv_10yr[med_idx]
     load_med = load_10yr[med_idx]
 
-    usable_cap = float(selected_kwh) * float(PART_C_CONSTANTS["usable_dod"])
-    max_pwr = float(selected_kwh) * float(PART_C_CONSTANTS["c_rate_max"])
-    eta_chg = float(PART_C_CONSTANTS["charge_efficiency"])
-    eta_dis = float(PART_C_CONSTANTS["discharge_efficiency"])
+    c_const = part_c_res.get("part_c_constants", PART_C_CONSTANTS)
+    usable_cap = float(selected_kwh) * float(c_const["usable_dod"])
+    max_pwr = float(selected_kwh) * float(c_const["c_rate_max"])
+    eta_chg = float(c_const["charge_efficiency"])
+    eta_dis = float(c_const["discharge_efficiency"])
 
     stored = 0.0
     self_used_h = np.zeros(8760, dtype=float)
@@ -174,6 +179,7 @@ def _build_cumulative_cashflow_df(
 
     pv_10yr = np.asarray(part_a_res["pv_kw_10yr"], dtype=float)
     load_10yr = np.asarray(part_b_res["load_kw_10yr"], dtype=float)
+    c_const = part_c_res.get("part_c_constants", PART_C_CONSTANTS)
 
     def _annual_net_series(kwh_cap: float) -> list[float]:
         val_case = part_d_res["valuations_by_capacity"][kwh_cap]["cases"]["base"]
@@ -187,7 +193,7 @@ def _build_cumulative_cashflow_df(
             load_kw_10yr=load_10yr,
             yearly_runs=scen["yearly_runs"],
             capacity_kwh=kwh_cap,
-            part_c_constants=part_c_res.get("part_c_constants", PART_C_CONSTANTS),
+            part_c_constants=c_const,
             median_idx=scen.get("median_weather_year_index"),
         )
 
@@ -199,30 +205,61 @@ def _build_cumulative_cashflow_df(
             net_by_yr.append(gross_sav - annual_om - res_cost)
         return net_by_yr
 
-    sel_capex = float(part_d_res["valuations_by_capacity"][float(selected_kwh)]["cases"]["base"]["upfront_cost_eur"])
+    has_battery = abs(float(selected_kwh)) > 1e-6
     pv0_capex = float(part_d_res["valuations_by_capacity"][0.0]["cases"]["base"]["upfront_cost_eur"])
-
-    sel_series = _annual_net_series(float(selected_kwh))
     pv0_series = _annual_net_series(0.0)
-
-    rows = []
-    cum_selected = -sel_capex
     cum_pv_only = -pv0_capex
 
+    if has_battery:
+        sel_capex = float(
+            part_d_res["valuations_by_capacity"][float(selected_kwh)]["cases"]["base"]["upfront_cost_eur"]
+        )
+        sel_series = _annual_net_series(float(selected_kwh))
+        cum_selected = -sel_capex
+        sel_label = f"Selected ({selected_kwh:g} kWh) (€)"
+
+    rows = []
     for yr in range(0, years + 1):
         if yr > 0:
-            cum_selected += sel_series[yr - 1]
             cum_pv_only += pv0_series[yr - 1]
+            if has_battery:
+                cum_selected += sel_series[yr - 1]
 
-        rows.append(
-            {
-                "Year": yr,
-                "Selected Config (€)": round(cum_selected),
-                "PV Only (0 kWh) (€)": round(cum_pv_only),
-            }
-        )
+        row = {"Year": yr, "PV Only (0 kWh) (€)": round(cum_pv_only)}
+        if has_battery:
+            row[sel_label] = round(cum_selected)
+        rows.append(row)
 
     return pd.DataFrame(rows).set_index("Year")
+
+
+def _render_cumulative_cashflow_chart(df: pd.DataFrame, height: int = 300) -> None:
+    plot_df = df.reset_index()
+    melted = plot_df.melt(id_vars="Year", var_name="Configuration", value_name="Cumulative (€)")
+
+    zero_rule = (
+        alt.Chart(pd.DataFrame({"y": [0]}))
+        .mark_rule(strokeDash=[5, 5], color="#888888")
+        .encode(y="y:Q")
+    )
+
+    lines = (
+        alt.Chart(melted)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("Year:Q", axis=alt.Axis(tickMinStep=1, format="d"), title="Year"),
+            y=alt.Y("Cumulative (€):Q", title="Cumulative Net Cash Flow (€)"),
+            color=alt.Color("Configuration:N", title=""),
+            tooltip=[
+                alt.Tooltip("Year:Q", format="d", title="Year"),
+                "Configuration:N",
+                alt.Tooltip("Cumulative (€):Q", format="€,.0f"),
+            ],
+        )
+    )
+
+    chart = (zero_rule + lines).properties(height=height)
+    st.altair_chart(chart, width="stretch")
 
 
 def _build_styled_battery_table(
@@ -295,12 +332,14 @@ def _cached_pipeline_run(
 
 with st.sidebar:
     st.header("1. Home & Load Requirement")
-    postal_code = st.text_input("Postal code (PLZ)", value=DEFAULT_PLZ, max_chars=10)
+    postal_code = st.text_input("Postal code (PLZ)", value=DEFAULT_PLZ, max_chars=5)
 
     clean_plz_sidebar = postal_code.strip()
     if clean_plz_sidebar != st.session_state["last_plz"]:
         st.session_state["last_plz"] = clean_plz_sidebar
-        st.session_state["grid_price_eur_kwh"] = _default_tariff_for_plz(clean_plz_sidebar)
+        resolved_tariff = _lookup_tariff_for_plz(clean_plz_sidebar)
+        if resolved_tariff is not None:
+            st.session_state["grid_price_eur_kwh"] = resolved_tariff
 
     roof_type = st.radio(
         "Roof type",
@@ -360,29 +399,6 @@ with st.sidebar:
         format="%.3f",
     )
 
-st.subheader("2. Hardware Options")
-col1, col2 = st.columns(2)
-
-with col1:
-    st.markdown(
-        f"**Standard Module:** {PANEL_TIERS['standard']['name']} "
-        f"(tilt {PART_A_CONSTANTS['tilt_slanted_deg']:.0f}° slanted / {PART_A_CONSTANTS['tilt_flat_deg']:.0f}° flat)"
-    )
-
-with col2:
-    auto_batt = st.checkbox("Use automatic battery recommendation", value=True)
-    battery_input = (
-        None
-        if auto_batt
-        else st.radio(
-            "Battery size (kWh)",
-            options=[0.0, 5.0, 10.0, 15.0],
-            index=2,
-            horizontal=True,
-            format_func=lambda x: f"{x:g} kWh",
-        )
-    )
-
 try:
     clean_plz = postal_code.strip()
     bundle = _cached_pipeline_run(
@@ -402,6 +418,37 @@ try:
     part_d = bundle["part_d"]
     part_e = bundle["part_e"]
 
+    available_tiers = sorted(float(k) for k in part_d["valuations_by_capacity"].keys())
+    if not available_tiers:
+        available_tiers = [0.0]
+
+    recommended_kwh = float(part_e["recommended_battery_kwh"])
+    default_tier_idx = (
+        available_tiers.index(recommended_kwh) if recommended_kwh in available_tiers else 0
+    )
+
+    with st.sidebar:
+        st.divider()
+        st.header("2. Hardware Options")
+        st.caption(
+            f"**Module:** {PANEL_TIERS['standard']['name']} "
+            f"({PART_A_CONSTANTS['tilt_slanted_deg']:.0f}° slanted / "
+            f"{PART_A_CONSTANTS['tilt_flat_deg']:.0f}° flat)"
+        )
+        auto_batt = st.checkbox("Use automatic battery recommendation", value=True)
+        if auto_batt:
+            selected_kwh = recommended_kwh
+        else:
+            selected_kwh = float(
+                st.radio(
+                    "Battery size (kWh)",
+                    options=available_tiers,
+                    index=default_tier_idx,
+                    horizontal=True,
+                    format_func=lambda x: f"{x:g} kWh",
+                )
+            )
+
     if not part_a.get("pvgis_available", True):
         err_detail = f" (`{part_a['pvgis_error']}`)" if part_a.get("pvgis_error") else ""
         st.warning(
@@ -411,9 +458,6 @@ try:
         if st.button("Retry PVGIS (Clear Cache)"):
             st.cache_data.clear()
             st.rerun()
-
-    recommended_kwh = float(part_e["recommended_battery_kwh"])
-    selected_kwh = recommended_kwh if battery_input is None else float(battery_input)
 
     sel_scen = part_c["battery_scenarios"][selected_kwh]
     sel_val = part_d["valuations_by_capacity"][selected_kwh]
@@ -426,7 +470,6 @@ try:
 
     monthly_df = _build_median_monthly_df(part_a, part_b, part_c, selected_kwh)
 
-    st.divider()
     st.subheader(f"Results — {part_a.get('location', clean_plz)}")
     st.caption(
         f"Data source: {part_a.get('yield_source', 'PVGIS SARAH-3')} | "
@@ -436,13 +479,21 @@ try:
         f"Load requirement: {float(part_b['annual_consumption_kwh']):,.0f} kWh/yr"
     )
 
-    st.info(STOP_CODE_MESSAGES.get(part_e["stop_code"], ""))
+    if auto_batt:
+        stop_msg = STOP_CODE_MESSAGES.get(part_e["stop_code"], "")
+        if stop_msg:
+            st.info(stop_msg)
+    else:
+        st.info(
+            f"Manual override active: showing **{selected_kwh:g} kWh** "
+            f"(automatic recommendation: **{recommended_kwh:g} kWh**)."
+        )
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(
         "System Size",
         f"{float(part_a['system_size_kwp']):.2f} kWp",
-        f"{int(part_a['panel_count'])} panels",
+        f"{int(part_a['panel_count'])} panels · {float(part_a['median_annual_yield_kwh']):,.0f} kWh/yr",
     )
     c2.metric(
         "Battery",
@@ -456,11 +507,13 @@ try:
     )
     pb_base = base_case["simple_payback_years"]
     pb_label = f"{pb_base:.1f} yrs" if pb_base is not None else ">20 yrs"
-    pb_sub = (
-        f"Range: {pb_low if pb_low is not None else '>20'} – {pb_high if pb_high is not None else '>20'} yrs | "
-        f"{float(part_a['median_annual_yield_kwh']):,.0f} kWh/yr"
+    pb_low_str = f"{float(pb_low):.1f}" if pb_low is not None else ">20"
+    pb_high_str = f"{float(pb_high):.1f}" if pb_high is not None else ">20"
+    c4.metric(
+        "Payback",
+        pb_label,
+        f"Range: {pb_low_str} – {pb_high_str} yrs",
     )
-    c4.metric("Payback", pb_label, pb_sub)
 
     p1, p2 = st.columns(2)
     p1.metric(
@@ -475,7 +528,7 @@ try:
     )
 
     st.divider()
-    st.subheader("3. Visual Energy & Economics Breakdown")
+    st.subheader("Visual Energy & Economics Breakdown")
 
     g1, g2 = st.columns(2)
 
@@ -490,12 +543,12 @@ try:
     with g2:
         st.markdown(f"**Battery Sizing Comparison (★ Recommended: {recommended_kwh:g} kWh)**")
         styled_batt = _build_styled_battery_table(part_c, part_d, recommended_kwh)
-        st.dataframe(styled_batt, width="stretch", hide_index=True, height=210)
+        st.dataframe(styled_batt, width="stretch", hide_index=True)
 
     st.divider()
     st.markdown("**20-Year Cumulative Net Cash Flow (Base Estimate, Undiscounted)**")
     cashflow_df = _build_cumulative_cashflow_df(part_a, part_b, part_c, part_d, selected_kwh)
-    st.line_chart(cashflow_df, height=300)
+    _render_cumulative_cashflow_chart(cashflow_df, height=300)
 
     monthly_grid_df = pd.DataFrame(
         {
