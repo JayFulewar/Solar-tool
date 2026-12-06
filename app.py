@@ -25,6 +25,9 @@ DEFAULT_ANNUAL_KWH = 3500.0
 DEFAULT_PLZ = "90522"
 FALLBACK_TARIFF_EUR_KWH = 0.364
 
+MIN_TARIFF = float(PART_D_CONSTANTS["min_grid_tariff_eur"])
+MAX_TARIFF = float(PART_D_CONSTANTS["max_grid_tariff_eur"])
+
 STOP_CODE_MESSAGES = {
     "below_min_kwp": (
         "Recommended 0 kWh (solar only): roof capacity is below 3.5 kWp, so most daytime "
@@ -44,11 +47,15 @@ STOP_CODE_MESSAGES = {
 }
 
 
+def _clamp_tariff(val: float) -> float:
+    return round(min(MAX_TARIFF, max(MIN_TARIFF, float(val))), 3)
+
+
 def _lookup_tariff_for_plz(plz: str) -> float | None:
     try:
         loc = resolve_location(plz, "DE")
         low, high = get_state_grid_band(loc["state"])
-        return round((float(low) + float(high)) / 2.0, 3)
+        return _clamp_tariff((float(low) + float(high)) / 2.0)
     except Exception:
         return None
 
@@ -56,13 +63,13 @@ def _lookup_tariff_for_plz(plz: str) -> float | None:
 if "annual_kwh" not in st.session_state:
     st.session_state["annual_kwh"] = DEFAULT_ANNUAL_KWH
 if "manual_roof_area_m2" not in st.session_state:
-    st.session_state["manual_roof_area_m2"] = ROOF_PRESETS_M2["standard"]
+    st.session_state["manual_roof_area_m2"] = float(ROOF_PRESETS_M2["standard"])
 if "last_plz" not in st.session_state:
     st.session_state["last_plz"] = DEFAULT_PLZ
 if "grid_price_eur_kwh" not in st.session_state:
     initial_tariff = _lookup_tariff_for_plz(DEFAULT_PLZ)
     st.session_state["grid_price_eur_kwh"] = (
-        initial_tariff if initial_tariff is not None else FALLBACK_TARIFF_EUR_KWH
+        initial_tariff if initial_tariff is not None else _clamp_tariff(FALLBACK_TARIFF_EUR_KWH)
     )
 
 
@@ -144,7 +151,7 @@ def _build_median_monthly_df(
     return monthly_df
 
 
-def _render_grouped_month_bar(df: pd.DataFrame, columns: list[str], height: int = 300) -> None:
+def _render_grouped_month_bar(df: pd.DataFrame, columns: list[str], height: int = 310) -> None:
     plot_df = df[columns].reset_index()
     melted = plot_df.melt(id_vars="Month", var_name="Series", value_name="kWh")
     chart = (
@@ -153,7 +160,7 @@ def _render_grouped_month_bar(df: pd.DataFrame, columns: list[str], height: int 
         .encode(
             x=alt.X("Month:N", sort=None, title="Month"),
             y=alt.Y("kWh:Q", title="Energy (kWh)"),
-            color=alt.Color("Series:N", title=""),
+            color=alt.Color("Series:N", title="", legend=alt.Legend(orient="bottom")),
             xOffset="Series:N",
             tooltip=["Month", "Series", alt.Tooltip("kWh:Q", format=",.1f")],
         )
@@ -180,9 +187,10 @@ def _build_cumulative_cashflow_df(
     pv_10yr = np.asarray(part_a_res["pv_kw_10yr"], dtype=float)
     load_10yr = np.asarray(part_b_res["load_kw_10yr"], dtype=float)
     c_const = part_c_res.get("part_c_constants", PART_C_CONSTANTS)
+    valuations = part_d_res["valuations_by_capacity"]
 
     def _annual_net_series(kwh_cap: float) -> list[float]:
-        val_case = part_d_res["valuations_by_capacity"][kwh_cap]["cases"]["base"]
+        val_case = valuations[kwh_cap]["cases"]["base"]
         pv_turnkey = float(val_case["pv_turnkey_eur"])
         annual_om = pv_turnkey * om_frac
         yr10_reserve = kwh_cap * reserve_eur_kwh
@@ -205,15 +213,15 @@ def _build_cumulative_cashflow_df(
             net_by_yr.append(gross_sav - annual_om - res_cost)
         return net_by_yr
 
-    has_battery = abs(float(selected_kwh)) > 1e-6
-    pv0_capex = float(part_d_res["valuations_by_capacity"][0.0]["cases"]["base"]["upfront_cost_eur"])
-    pv0_series = _annual_net_series(0.0)
-    cum_pv_only = -pv0_capex
+    has_pv0 = 0.0 in valuations
+    if has_pv0:
+        pv0_capex = float(valuations[0.0]["cases"]["base"]["upfront_cost_eur"])
+        pv0_series = _annual_net_series(0.0)
+        cum_pv_only = -pv0_capex
 
+    has_battery = abs(float(selected_kwh)) > 1e-6 or not has_pv0
     if has_battery:
-        sel_capex = float(
-            part_d_res["valuations_by_capacity"][float(selected_kwh)]["cases"]["base"]["upfront_cost_eur"]
-        )
+        sel_capex = float(valuations[float(selected_kwh)]["cases"]["base"]["upfront_cost_eur"])
         sel_series = _annual_net_series(float(selected_kwh))
         cum_selected = -sel_capex
         sel_label = f"Selected ({selected_kwh:g} kWh) (€)"
@@ -221,11 +229,14 @@ def _build_cumulative_cashflow_df(
     rows = []
     for yr in range(0, years + 1):
         if yr > 0:
-            cum_pv_only += pv0_series[yr - 1]
+            if has_pv0:
+                cum_pv_only += pv0_series[yr - 1]
             if has_battery:
                 cum_selected += sel_series[yr - 1]
 
-        row = {"Year": yr, "PV Only (0 kWh) (€)": round(cum_pv_only)}
+        row: dict[str, int] = {"Year": yr}
+        if has_pv0:
+            row["PV Only (0 kWh) (€)"] = round(cum_pv_only)
         if has_battery:
             row[sel_label] = round(cum_selected)
         rows.append(row)
@@ -233,7 +244,8 @@ def _build_cumulative_cashflow_df(
     return pd.DataFrame(rows).set_index("Year")
 
 
-def _render_cumulative_cashflow_chart(df: pd.DataFrame, height: int = 300) -> None:
+def _render_cumulative_cashflow_chart(df: pd.DataFrame, height: int = 310) -> None:
+    max_yr = int(df.index.max()) if not df.empty else int(PART_D_CONSTANTS["analysis_years"])
     plot_df = df.reset_index()
     melted = plot_df.melt(id_vars="Year", var_name="Configuration", value_name="Cumulative (€)")
 
@@ -247,13 +259,18 @@ def _render_cumulative_cashflow_chart(df: pd.DataFrame, height: int = 300) -> No
         alt.Chart(melted)
         .mark_line(point=True)
         .encode(
-            x=alt.X("Year:Q", axis=alt.Axis(tickMinStep=1, format="d"), title="Year"),
+            x=alt.X(
+                "Year:Q",
+                scale=alt.Scale(domain=[0, max_yr]),
+                axis=alt.Axis(tickMinStep=1, format="d"),
+                title="Year",
+            ),
             y=alt.Y("Cumulative (€):Q", title="Cumulative Net Cash Flow (€)"),
-            color=alt.Color("Configuration:N", title=""),
+            color=alt.Color("Configuration:N", title="", legend=alt.Legend(orient="bottom")),
             tooltip=[
                 alt.Tooltip("Year:Q", format="d", title="Year"),
                 "Configuration:N",
-                alt.Tooltip("Cumulative (€):Q", format="€,.0f"),
+                alt.Tooltip("Cumulative (€):Q", format=",.0f", title="Cumulative (€)"),
             ],
         )
     )
@@ -392,8 +409,8 @@ with st.sidebar:
 
     grid_price_eur_kwh = st.number_input(
         "Electricity price (€/kWh)",
-        min_value=float(PART_D_CONSTANTS["min_grid_tariff_eur"]),
-        max_value=float(PART_D_CONSTANTS["max_grid_tariff_eur"]),
+        min_value=MIN_TARIFF,
+        max_value=MAX_TARIFF,
         key="grid_price_eur_kwh",
         step=0.005,
         format="%.3f",
@@ -423,9 +440,7 @@ try:
         available_tiers = [0.0]
 
     recommended_kwh = float(part_e["recommended_battery_kwh"])
-    default_tier_idx = (
-        available_tiers.index(recommended_kwh) if recommended_kwh in available_tiers else 0
-    )
+    default_tier = recommended_kwh if recommended_kwh in available_tiers else available_tiers[0]
 
     with st.sidebar:
         st.divider()
@@ -437,13 +452,16 @@ try:
         )
         auto_batt = st.checkbox("Use automatic battery recommendation", value=True)
         if auto_batt:
-            selected_kwh = recommended_kwh
+            st.session_state["manual_battery_kwh"] = default_tier
+            selected_kwh = default_tier
         else:
+            if st.session_state.get("manual_battery_kwh") not in available_tiers:
+                st.session_state["manual_battery_kwh"] = default_tier
             selected_kwh = float(
                 st.radio(
                     "Battery size (kWh)",
                     options=available_tiers,
-                    index=default_tier_idx,
+                    key="manual_battery_kwh",
                     horizontal=True,
                     format_func=lambda x: f"{x:g} kWh",
                 )
@@ -507,13 +525,13 @@ try:
     )
     pb_base = base_case["simple_payback_years"]
     pb_label = f"{pb_base:.1f} yrs" if pb_base is not None else ">20 yrs"
-    pb_low_str = f"{float(pb_low):.1f}" if pb_low is not None else ">20"
-    pb_high_str = f"{float(pb_high):.1f}" if pb_high is not None else ">20"
-    c4.metric(
-        "Payback",
-        pb_label,
-        f"Range: {pb_low_str} – {pb_high_str} yrs",
-    )
+    if pb_low is None and pb_high is None:
+        pb_range_str = "Range: >20 yrs"
+    else:
+        pb_low_str = f"{float(pb_low):.1f}" if pb_low is not None else ">20"
+        pb_high_str = f"{float(pb_high):.1f}" if pb_high is not None else ">20"
+        pb_range_str = f"Range: {pb_low_str} – {pb_high_str} yrs"
+    c4.metric("Payback", pb_label, pb_range_str)
 
     p1, p2 = st.columns(2)
     p1.metric(
@@ -537,7 +555,7 @@ try:
         _render_grouped_month_bar(
             monthly_df,
             ["PV Yield (kWh)", "Household Load (kWh)", "Self-Used Solar (kWh)"],
-            height=300,
+            height=310,
         )
 
     with g2:
@@ -548,22 +566,13 @@ try:
     st.divider()
     st.markdown("**20-Year Cumulative Net Cash Flow (Base Estimate, Undiscounted)**")
     cashflow_df = _build_cumulative_cashflow_df(part_a, part_b, part_c, part_d, selected_kwh)
-    _render_cumulative_cashflow_chart(cashflow_df, height=300)
+    _render_cumulative_cashflow_chart(cashflow_df, height=310)
 
-    monthly_grid_df = pd.DataFrame(
-        {
-            "Self-Used Solar (kWh)": monthly_df["Self-Used Solar (kWh)"],
-            "Grid Export (kWh)": monthly_df["Grid Export (kWh)"],
-            "Est. Grid Import (kWh)": monthly_df["Est. Grid Import (kWh)"],
-        },
-        index=monthly_df.index,
-    )
-    monthly_grid_df.index.name = "Month"
     st.markdown("**Monthly Self-Use vs. Grid Export & Grid Import (kWh)**")
     _render_grouped_month_bar(
-        monthly_grid_df,
+        monthly_df,
         ["Self-Used Solar (kWh)", "Grid Export (kWh)", "Est. Grid Import (kWh)"],
-        height=300,
+        height=310,
     )
 
     with st.expander("Key Engineering & Economic Assumptions"):
