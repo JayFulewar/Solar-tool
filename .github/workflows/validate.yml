@@ -1,0 +1,41 @@
+name: Run Model Validation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "engine.py"
+      - "validation/run_validation.py"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pvlib pgeocode pandas numpy
+
+      - name: Run validation benchmark
+        run: |
+          mkdir -p pvgis_cache
+          python validation/run_validation.py
+
+      - name: Commit updated results.md
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add validation/results.md
+          git diff --staged --quiet || (git commit -m "chore: update validation results" && git push)
