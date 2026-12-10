@@ -2,7 +2,7 @@
 
 **[Live Demo on Streamlit Cloud](https://solar-tool-lea9engx5uquwdzt3gn3xs.streamlit.app/)**
 
-![Solar Check Dashboard Preview](Solar-tool/assets/dashboard_preview.png)
+![Solar Check Dashboard Preview](assets/dashboard_preview.png)
 
 An open-source residential solar PV and LFP battery techno-economic feasibility tool for Germany—simulating 10 historical PVGIS SARAH-3 weather years (`87,600` hours) with calendar-aligned BDEW H0 household loads and marginal payback storage sizing.
 
