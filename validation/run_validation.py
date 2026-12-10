@@ -152,7 +152,7 @@ def _htw_quality_standards_section() -> list[str]:
         "| HTW Standard Criterion | Implementation in `solar-tool` | Status |",
         "| :--- | :--- | :---: |",
         "| Disclose usable vs. nominal battery capacity | `usable_dod` applied explicitly in dispatch (`part_c`) and documented in UI expander | Pass |",
-        "| Account for PV module degradation over lifetime | Annual linear PV degradation modeled across the 20-year horizon (`part_d`) | Pass |",
+        "| Account for PV module degradation over lifetime | Annual compounded PV degradation modeled across the 20-year horizon (`part_d`) | Pass |",
         "| Avoid inflated electricity price escalation | Evaluated in real today's euros without optimistic 5%/yr tariff inflation | Pass |",
         "| Document technical & economic parameters | All CapEx ranges, EEG 2026 tariffs, losses, O&M, and Year-10 reserve shown in UI | Pass |",
         "| Disclose temporal resolution & limitations | Hourly BDEW H0 + PVGIS SARAH-3 stated; shading & meter cabinet exclusions noted | Pass |",
