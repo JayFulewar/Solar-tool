@@ -8,7 +8,14 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from engine import PART_A_CONSTANTS, PART_C_CONSTANTS, run_full_pipeline  # noqa: E402
+from engine import (  # noqa: E402
+    PART_A_CONSTANTS,
+    PART_C_CONSTANTS,
+    run_full_pipeline,
+    run_part_a,
+    run_part_b,
+    run_part_c,
+)
 
 # Ground-truth PVGIS SARAH-3 specific yields (kWh/kWp/yr) for South, 35° tilt, 14% system loss
 # Source: EU Commission JRC PVGIS 5.3 (SARAH-3) reference dataset
@@ -22,7 +29,8 @@ PVGIS_REF_14PCT_LOSS = [
 # Ground-truth HTW Berlin Unabhängigkeitsrechner self-sufficiency (Autarkiegrad)
 # Reference conditions: ~10 kWp South, 4,800 kWh/yr load, ~1,024 kWh/kWp/yr specific yield
 # Source: https://solar.htw-berlin.de/rechner/unabhaengigkeitsrechner/
-HTW_REFERENCE_PLZ = "34117"  # Kassel (~1,020-1,030 kWh/kWp/yr)
+HTW_REFERENCE_PLZ = "34117"   # Kassel (~1,020-1,030 kWh/kWp/yr)
+HTW_REFERENCE_ROOF_M2 = 58.0  # 58.0 m² * 0.80 = 46.4 m² usable -> 23 * 440 Wp = 10.12 kWp
 HTW_ANNUAL_LOAD_KWH = 4800.0
 HTW_REFERENCE_POINTS = [
     {"usable_kwh": 0.0, "htw_autarkie_pct": 36.0},
@@ -34,7 +42,6 @@ HTW_REFERENCE_POINTS = [
 
 def _run_pvgis_validation() -> tuple[list[str], float]:
     loss_pct = float(PART_A_CONSTANTS.get("system_loss_pct", 14.0))
-    # Adjust JRC 14%-loss reference proportionally if engine uses a different loss assumption
     loss_scale = (100.0 - loss_pct) / 86.0
 
     lines = [
@@ -81,38 +88,35 @@ def _run_pvgis_validation() -> tuple[list[str], float]:
 
 def _run_htw_validation() -> tuple[list[str], float, float]:
     dod = float(PART_C_CONSTANTS.get("usable_dod", 0.85))
-    bundle = run_full_pipeline(
+    exact_nom_tiers = tuple(float(pt["usable_kwh"]) / dod for pt in HTW_REFERENCE_POINTS)
+
+    part_a = run_part_a(
         postal_code=HTW_REFERENCE_PLZ,
         roof_type="slanted",
         direction="south",
-        roof_area_m2=None,
+        roof_area_m2=HTW_REFERENCE_ROOF_M2,
         roof_preset="standard",
-        annual_kwh=HTW_ANNUAL_LOAD_KWH,
         panel_tier="standard",
-        grid_price_eur_kwh=0.364,
-        high_self_use_profile=False,
     )
-    part_a = bundle["part_a"]
-    part_c = bundle["part_c"]
     if not part_a.get("pvgis_available", True):
         raise RuntimeError(f"PVGIS offline for PLZ {HTW_REFERENCE_PLZ}: {part_a.get('pvgis_error')}")
 
+    part_b = run_part_b(annual_consumption_kwh=HTW_ANNUAL_LOAD_KWH)
+    part_c = run_part_c(
+        part_a_result=part_a,
+        part_b_result=part_b,
+        battery_sizes_kwh=exact_nom_tiers,
+    )
+
     kwp = float(part_a["system_size_kwp"])
     spec_yield = float(part_a["median_annual_yield_kwh"]) / kwp
-
     scenarios = part_c["battery_scenarios"]
-    nom_tiers = sorted(float(k) for k in scenarios.keys())
-    usable_tiers = np.array([k * dod for k in nom_tiers], dtype=float)
-    model_autarkie_tiers = np.array(
-        [float(scenarios[k]["median_self_sufficiency_pct"]) for k in nom_tiers],
-        dtype=float,
-    )
 
     lines = [
         "## 2. Self-Sufficiency Validation (HTW Berlin *Unabhängigkeitsrechner*)",
         "",
         f"Configuration: PLZ `{HTW_REFERENCE_PLZ}` (`{kwp:.2f} kWp`, `{spec_yield:,.0f} kWh/kWp/yr`), "
-        f"load `{HTW_ANNUAL_LOAD_KWH:,.0f} kWh/yr`, usable DoD `{dod * 100:.0f}%`.",
+        f"load `{HTW_ANNUAL_LOAD_KWH:,.0f} kWh/yr`, usable DoD `{dod * 100:.0f}%` (exact usable tiers).",
         "",
         "| Usable Battery (kWh) | Model Autarkie (%) | HTW Berlin Ref (%) | Diff (pp) |",
         "| ---: | ---: | ---: | ---: |",
@@ -121,8 +125,9 @@ def _run_htw_validation() -> tuple[list[str], float, float]:
     signed_errors: list[float] = []
     for pt in HTW_REFERENCE_POINTS:
         u_kwh = float(pt["usable_kwh"])
+        nom_kwh = u_kwh / dod
         ref_pct = float(pt["htw_autarkie_pct"])
-        model_pct = float(np.interp(u_kwh, usable_tiers, model_autarkie_tiers))
+        model_pct = float(scenarios[nom_kwh]["median_self_sufficiency_pct"])
         diff_pp = model_pct - ref_pct
         signed_errors.append(diff_pp)
 
