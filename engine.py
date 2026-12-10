@@ -1090,8 +1090,8 @@ def run_part_e(
             next_yr1_sav = float(next_val["year1_gross_savings_eur"]["base"])
             delta_yr1_sav = round(next_yr1_sav - prev_yr1_sav, 0)
 
-            if delta_avg_bill_sav > 0.0 and delta_capex > 0.0:
-                marginal_payback: float | None = round(delta_capex / delta_avg_bill_sav, 1)
+            if delta_avg_cf > 0.0 and delta_capex > 0.0:
+                marginal_payback: float | None = round(delta_capex / delta_avg_cf, 1)
                 passes = marginal_payback <= payback_limit
                 near_threshold = abs(marginal_payback - payback_limit) <= near_window
                 fail_code = "payback_exceeded"
