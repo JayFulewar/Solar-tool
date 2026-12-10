@@ -50,6 +50,7 @@ STOP_CODE_MESSAGES = {
     ),
 }
 
+
 def _clamp_tariff(val: float) -> float:
     return round(min(MAX_TARIFF, max(MIN_TARIFF, float(val))), 3)
 
@@ -343,7 +344,7 @@ def _build_marginal_steps_df(step_evaluations: list[dict]) -> pd.DataFrame:
             {
                 "Upgrade Step": f"{step['from_kwh']:g} → {step['to_kwh']:g} kWh",
                 "Extra Cost (€)": f"+€{int(round(step['delta_capex_eur'])):,}",
-                "Extra Avg Savings (€/yr)": f"+€{step['delta_avg_annual_bill_savings_eur']:,.0f}/yr",
+                "Extra Net Cash Flow (€/yr)": f"+€{step['delta_avg_annual_net_cf_eur']:,.0f}/yr",
                 "Marginal Payback": f"{mpb:.1f} yrs" if mpb is not None else "No positive gain",
                 "Limit": f"≤ {step['threshold_years']:.1f} yrs",
                 "Result": "Pass" if step["passes"] else "Stop",
@@ -408,6 +409,9 @@ with st.sidebar:
         )
     else:
         direction = "east_west"
+        st.caption(
+            f"Flat roofs automatically use a {PART_A_CONSTANTS['tilt_flat_deg']:.0f}° East / West layout."
+        )
 
     use_manual_roof_area = st.checkbox("Enter gross roof area manually (m²)", value=False)
     if use_manual_roof_area:
@@ -528,7 +532,7 @@ try:
     base_case = sel_val["cases"]["base"]
 
     capex_low, capex_high = sel_val["upfront_cost_eur"]["range"]
-    sav_low, sav_high = sel_val["year1_gross_savings_eur"]["range"]
+    net_yr1_low, net_yr1_high = sel_val["year1_net_cashflow_eur"]["range"]
     pb_low, pb_high = sel_val["simple_payback_years"]["range"]
     prof_low, prof_high = sel_val["net_profit_20yr_eur"]["range"]
 
@@ -593,7 +597,7 @@ try:
     r2_c2.metric(
         "Annual Savings (Yr 1)",
         f"€{int(round(base_case['year1_gross_savings_eur'])):,} / yr",
-        f"Range: €{int(round(sav_low)):,} – €{int(round(sav_high)):,} / yr",
+        f"Net after O&M: €{int(round(net_yr1_low)):,} – €{int(round(net_yr1_high)):,} / yr",
         border=True,
     )
     r2_c3.metric(
